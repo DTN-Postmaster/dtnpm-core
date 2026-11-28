@@ -16,6 +16,9 @@ pub trait PeerObserver: Send + Sync {
     fn on_cla_registered(&self, _cla_name: &str, _cla_type: &str, _aliases: &[String]) {}
     fn on_peer_up(&self, cla_name: &str, cla_type: &str, addr: &ClaAddress, node_ids: &[NodeId]);
     fn on_peer_down(&self, cla_name: &str, addr: &ClaAddress);
+    /// Called after a deferred CLA transfer completes (`TransferOutcome::Completed`)
+    /// and Hardy BPA has returned any retained bundle to `Waiting`.
+    fn on_transfer_completed(&self, _bundle_id: &Id) {}
 }
 
 /// [`Cla`] wrapper delegating all operations to `inner` while wrapping its
@@ -137,7 +140,11 @@ impl Sink for ObservedClaSink {
         bundle_id: &Id,
         outcome: hardy_bpa::cla::TransferOutcome,
     ) -> ClaResult<()> {
-        self.inner.transfer_outcome(bundle_id, outcome).await
+        let res = self.inner.transfer_outcome(bundle_id, outcome).await;
+        if res.is_ok() && matches!(outcome, hardy_bpa::cla::TransferOutcome::Completed) {
+            self.observer.on_transfer_completed(bundle_id);
+        }
+        res
     }
 }
 
@@ -182,6 +189,7 @@ mod tests {
 
     struct CountingObserver {
         peer_up_calls: AtomicUsize,
+        transfer_completed_calls: AtomicUsize,
     }
 
     impl PeerObserver for CountingObserver {
@@ -196,6 +204,10 @@ mod tests {
         }
 
         fn on_peer_down(&self, _cla_name: &str, _addr: &ClaAddress) {}
+
+        fn on_transfer_completed(&self, _bundle_id: &Id) {
+            self.transfer_completed_calls.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[tokio::test]
@@ -205,6 +217,7 @@ mod tests {
 
         let observer_rejected = Arc::new(CountingObserver {
             peer_up_calls: AtomicUsize::new(0),
+            transfer_completed_calls: AtomicUsize::new(0),
         });
         let sink_rejected = ObservedClaSink {
             cla_name: "file-1".to_string(),
@@ -222,6 +235,7 @@ mod tests {
 
         let observer_accepted = Arc::new(CountingObserver {
             peer_up_calls: AtomicUsize::new(0),
+            transfer_completed_calls: AtomicUsize::new(0),
         });
         let sink_accepted = ObservedClaSink {
             cla_name: "file-1".to_string(),
@@ -236,5 +250,35 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(observer_accepted.peer_up_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn transfer_outcome_notifies_observer_on_completed_only() {
+        let observer = Arc::new(CountingObserver {
+            peer_up_calls: AtomicUsize::new(0),
+            transfer_completed_calls: AtomicUsize::new(0),
+        });
+        let sink = ObservedClaSink {
+            cla_name: "tcpcl-1".to_string(),
+            cla_type: "tcpclv4".to_string(),
+            inner: Box::new(MockSink { accept_peer: true }),
+            observer: observer.clone(),
+        };
+
+        let id = Id {
+            source: "dtn://stata/app".parse().unwrap(),
+            timestamp: hardy_bpv7::creation_timestamp::CreationTimestamp::now(),
+            fragment_info: None,
+        };
+
+        sink.transfer_outcome(&id, hardy_bpa::cla::TransferOutcome::Failed)
+            .await
+            .unwrap();
+        assert_eq!(observer.transfer_completed_calls.load(Ordering::SeqCst), 0);
+
+        sink.transfer_outcome(&id, hardy_bpa::cla::TransferOutcome::Completed)
+            .await
+            .unwrap();
+        assert_eq!(observer.transfer_completed_calls.load(Ordering::SeqCst), 1);
     }
 }
