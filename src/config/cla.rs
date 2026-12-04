@@ -4,6 +4,8 @@ use core::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
 
 /// Canonical automatic APRS transport aliases for all built-in CLA families.
 pub const BUILTIN_CLA_TRANSPORT_ALIASES: &[&str] = &["TCPCL", "LTP", "HQFBP", "MERCURY", "FILE"];
@@ -39,11 +41,96 @@ pub fn canonical_cla_aliases(cla_type: &str, configured: &[String]) -> Vec<Strin
     set.into_iter().collect()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Preset for managed external modem CLI subprocesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModemPreset {
+    #[default]
+    Custom,
+    DirewolfKiss,
+    MercuryCli,
+}
+
+/// Optional managed external modem CLI subprocess configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ModemProcessConfig {
+    pub enabled: bool,
+    pub preset: ModemPreset,
+    pub binary_path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub auto_restart: bool,
+}
+
+impl Default for ModemProcessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: ModemPreset::Custom,
+            binary_path: String::new(),
+            args: Vec::new(),
+            working_dir: None,
+            auto_restart: true,
+        }
+    }
+}
+
+fn default_rigctld_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 4532))
+}
+
+fn default_cat_poll() -> Duration {
+    Duration::from_secs(1)
+}
+
+fn default_tot_warning_sec() -> u32 {
+    60
+}
+
+/// Optional Hamlib `rigctld` CAT control & RF TOT safety configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct CatControlConfig {
+    pub enabled: bool,
+    #[serde(default = "default_rigctld_addr")]
+    pub rigctld_addr: SocketAddr,
+    #[serde(with = "crate::duration::serde_duration", default = "default_cat_poll")]
+    pub poll_interval: Duration,
+    #[serde(default = "default_tot_warning_sec")]
+    pub tx_tot_warning_sec: u32,
+}
+
+impl Default for CatControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rigctld_addr: default_rigctld_addr(),
+            poll_interval: default_cat_poll(),
+            tx_tot_warning_sec: default_tot_warning_sec(),
+        }
+    }
+}
+
 /// CLA entry in configuration file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaConfig {
     /// Human-readable unique name for this CLA instance.
     pub name: String,
+    /// Administrative enable flag (`false` -> `DISABLED` state).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     /// Specific CLA type and configuration.
     #[serde(flatten)]
     pub cla_type: ClaType,
@@ -56,6 +143,22 @@ pub struct ClaConfig {
     /// Optional APRS-style CLA/band aliases (e.g. `["VHF", "2M"]`, `["QO100"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Optional managed external modem CLI subprocess.
+    #[serde(
+        default,
+        rename = "modem-process",
+        alias = "modem_process",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub modem_process: Option<ModemProcessConfig>,
+    /// Optional Hamlib `rigctld` CAT control and TOT warning threshold.
+    #[serde(
+        default,
+        rename = "cat-control",
+        alias = "cat_control",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cat_control: Option<CatControlConfig>,
 }
 
 impl ClaConfig {

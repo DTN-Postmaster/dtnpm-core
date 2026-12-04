@@ -56,7 +56,7 @@ subtle = "2"
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "formatting", "local-offset"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "net", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "net", "sync", "time", "process", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"

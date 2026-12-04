@@ -777,13 +777,99 @@ impl HamConfig {
             }
             // Propagate callsign to CLAs that require it if missing
             for cla in &mut self.clas {
-                if let cla::ClaType::MercuryArq(ref mut m_cfg) = cla.cla_type
-                    && m_cfg.my_callsign.is_none()
-                {
-                    m_cfg.my_callsign = Some(cs.clone());
+                match cla.cla_type {
+                    cla::ClaType::MercuryArq(ref mut m_cfg) if m_cfg.my_callsign.is_none() => {
+                        m_cfg.my_callsign = Some(cs.clone());
+                    }
+                    cla::ClaType::Other {
+                        ref cla_type,
+                        ref mut config,
+                    } if cla_type.trim().eq_ignore_ascii_case("hqfbp") => {
+                        if let Some(obj) = config.as_object_mut() {
+                            let missing = obj
+                                .get("callsign")
+                                .and_then(|v| v.as_str())
+                                .is_none_or(|s| s.trim().is_empty());
+                            if missing {
+                                obj.insert(
+                                    "callsign".to_string(),
+                                    serde_json::Value::String(cs.clone()),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
+    }
+
+    /// Atomically persists the `clas` section to the given TOML or YAML config file (`0600` `.tmp` + `rename`).
+    pub fn persist_clas_atomic(config_path: &Path, clas: &[cla::ClaConfig]) -> anyhow::Result<()> {
+        let existing = if config_path.exists() {
+            std::fs::read_to_string(config_path)?
+        } else {
+            String::new()
+        };
+
+        let is_toml = config_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+
+        let serialized = if is_toml {
+            let mut doc: toml::Value = if existing.trim().is_empty() {
+                toml::Value::Table(toml::map::Map::new())
+            } else {
+                toml::from_str(&existing)?
+            };
+            let clas_val = toml::Value::try_from(clas)?;
+            if let Some(table) = doc.as_table_mut() {
+                table.insert("clas".to_string(), clas_val);
+            }
+            toml::to_string_pretty(&doc)?
+        } else {
+            let mut doc: yaml_serde::Value = if existing.trim().is_empty() {
+                yaml_serde::Value::Mapping(yaml_serde::Mapping::new())
+            } else {
+                yaml_serde::from_str(&existing)?
+            };
+            let clas_val = yaml_serde::to_value(clas)?;
+            if let yaml_serde::Value::Mapping(ref mut map) = doc {
+                map.insert(yaml_serde::Value::String("clas".to_string()), clas_val);
+            }
+            yaml_serde::to_string(&doc)?
+        };
+
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = config_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dtnpm.yaml");
+        let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+        let tmp_path = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, config_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     fn find_default_config() -> Option<PathBuf> {

@@ -1,13 +1,25 @@
 //! CLA manager for runtime CLA interaction, peer status tracking and connection management.
 
-use crate::coordinator::ContactExecutionEndpoint;
+use crate::cat_rigctld::{CatTelemetrySnapshot, PttTotTracker};
+use crate::cla_supervisor::{
+    ClaCapabilitiesDto, ClaConsoleBuffer, ClaConsoleEntry, ClaDetailResponse, ClaEngineFactory,
+    ClaOperationalState, ClaOverviewListResponse, ClaQueueSummaryDto, ClaQueuedBundleDto,
+    ClaRuntimeHandle, ClaSummaryItem, ClaTelemetryItem, InFlightTransferDto, ModemProcessStatus,
+    ModemProcessSupervisor, NodeLinkHealthSummary, TncTelemetryDto, now_epoch_ms,
+    recommended_quick_action, sort_clas_by_priority,
+};
+use crate::config::cla::ClaConfig;
+use crate::coordinator::{ContactExecutionEndpoint, CoordinatorCommand, CoordinatorWindowStatus};
+use crate::kiss_hw::KissHardwareRequest;
 use hardy_bpv7::eid::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{info, warn};
 
 /// Connection status of a remote CLA peer.
@@ -42,23 +54,899 @@ struct RegisteredContactPeer {
     endpoint: Arc<dyn ContactExecutionEndpoint>,
 }
 
+/// Runtime entry for a single configured CLA managed by [`ClaManager`].
+pub struct ManagedClaEntry {
+    pub config: ClaConfig,
+    pub state: ClaOperationalState,
+    pub active_peer: Option<String>,
+    pub error_detail: Option<String>,
+    pub runtime_handle: Option<Arc<dyn ClaRuntimeHandle>>,
+    pub coordinator_cmd: Option<mpsc::Sender<CoordinatorCommand>>,
+    pub coordinator_status: Option<watch::Receiver<CoordinatorWindowStatus>>,
+    pub modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
+    pub cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
+    pub cancel_tx: Option<watch::Sender<bool>>,
+    pub ptt_tracker: Arc<std::sync::Mutex<PttTotTracker>>,
+    pub console: Arc<ClaConsoleBuffer>,
+    pub in_flight: Option<InFlightTransferDto>,
+}
+
+impl ManagedClaEntry {
+    #[must_use]
+    pub fn from_config(config: ClaConfig) -> Self {
+        let tot_sec = config
+            .cat_control
+            .as_ref()
+            .map_or(60, |c| c.tx_tot_warning_sec);
+        let initial_state = if !config.enabled {
+            ClaOperationalState::Disabled
+        } else if config.modem_process.as_ref().is_some_and(|m| m.enabled) {
+            ClaOperationalState::ModemStarting
+        } else if config.schedule.is_some() {
+            ClaOperationalState::IdleScheduled
+        } else {
+            ClaOperationalState::IdleManual
+        };
+        Self {
+            config,
+            state: initial_state,
+            active_peer: None,
+            error_detail: None,
+            runtime_handle: None,
+            coordinator_cmd: None,
+            coordinator_status: None,
+            modem_supervisor: None,
+            cat_rx: None,
+            cancel_tx: None,
+            ptt_tracker: Arc::new(std::sync::Mutex::new(PttTotTracker::new(tot_sec))),
+            console: Arc::new(ClaConsoleBuffer::new()),
+            in_flight: None,
+        }
+    }
+}
+
 /// Thread-safe manager for configured CLAs and their peers.
 #[derive(Clone, Default)]
 pub struct ClaManager {
     tcp_peers: Arc<RwLock<Vec<RegisteredTcpPeer>>>,
     contact_peers: Arc<RwLock<Vec<RegisteredContactPeer>>>,
     statuses: Arc<RwLock<HashMap<String, PeerStatusInfo>>>,
+    managed_clas: Arc<RwLock<HashMap<String, ManagedClaEntry>>>,
+    cla_order: Arc<RwLock<Vec<String>>>,
+    config_path: Arc<RwLock<Option<PathBuf>>>,
+    root_callsign: Arc<RwLock<Option<String>>>,
+    engine_factory: Arc<RwLock<Option<Arc<dyn ClaEngineFactory>>>>,
+    storage_db_path: Arc<RwLock<Option<PathBuf>>>,
+    route_manager: Arc<RwLock<Option<Arc<crate::routing::RouteManager>>>>,
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    in_flight_map: Arc<std::sync::Mutex<HashMap<String, InFlightTransferDto>>>,
+    initialized: Arc<std::sync::atomic::AtomicBool>,
+    telemetry_tx: Arc<tokio::sync::OnceCell<tokio::sync::broadcast::Sender<Vec<ClaTelemetryItem>>>>,
+}
+
+struct EntrySnapshotInput {
+    config: ClaConfig,
+    state: ClaOperationalState,
+    active_peer: Option<String>,
+    error_detail: Option<String>,
+    runtime_handle: Option<Arc<dyn ClaRuntimeHandle>>,
+    coordinator_status: Option<watch::Receiver<CoordinatorWindowStatus>>,
+    modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
+    cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
+    ptt_tracker: Arc<std::sync::Mutex<PttTotTracker>>,
+    console: Arc<ClaConsoleBuffer>,
+    in_flight: Option<InFlightTransferDto>,
 }
 
 impl ClaManager {
     /// Creates a new empty CLA manager.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            tcp_peers: Arc::new(RwLock::new(Vec::new())),
-            contact_peers: Arc::new(RwLock::new(Vec::new())),
-            statuses: Arc::new(RwLock::new(HashMap::new())),
+        Self::default()
+    }
+
+    /// Returns `true` once runtime/startup CLA registration has been initialized.
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.initialized.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets optional BPA SQLite DB path and RouteManager for per-CLA queue correlation.
+    pub async fn set_queue_context(
+        &self,
+        db_path: Option<PathBuf>,
+        route_manager: Option<Arc<crate::routing::RouteManager>>,
+    ) {
+        *self.storage_db_path.write().await = db_path;
+        *self.route_manager.write().await = route_manager;
+    }
+
+    /// Configures config-file persistence and hot-reload factory hooks.
+    pub async fn configure_runtime(
+        &self,
+        config_path: Option<PathBuf>,
+        root_callsign: Option<String>,
+        factory: Option<Arc<dyn ClaEngineFactory>>,
+    ) {
+        *self.config_path.write().await = config_path;
+        *self.root_callsign.write().await = root_callsign;
+        *self.engine_factory.write().await = factory;
+        self.initialized
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Registers or updates a managed CLA entry.
+    pub async fn register_managed_cla(&self, entry: ManagedClaEntry) {
+        self.initialized
+            .store(true, std::sync::atomic::Ordering::Release);
+        let name = entry.config.name.clone();
+        let mut order = self.cla_order.write().await;
+        if !order.contains(&name) {
+            order.push(name.clone());
         }
+        self.managed_clas.write().await.insert(name, entry);
+    }
+
+    /// Updates operational state for a managed CLA.
+    pub async fn set_cla_state(
+        &self,
+        name: &str,
+        state: ClaOperationalState,
+        active_peer: Option<String>,
+        error_detail: Option<String>,
+    ) {
+        let mut guard = self.managed_clas.write().await;
+        if let Some(entry) = guard.get_mut(name) {
+            entry.state = state;
+            entry.active_peer = active_peer;
+            entry.error_detail = error_detail;
+        }
+    }
+
+    /// Updates live in-flight transfer progress for a CLA synchronously in strict call order.
+    pub fn update_in_flight_sync(&self, name: &str, transfer: Option<InFlightTransferDto>) {
+        if let Ok(mut map) = self.in_flight_map.lock() {
+            match transfer {
+                Some(t) => {
+                    map.insert(name.to_string(), t);
+                }
+                None => {
+                    map.remove(name);
+                }
+            }
+        }
+    }
+
+    /// Updates live in-flight transfer progress for a CLA.
+    pub async fn update_in_flight(&self, name: &str, transfer: Option<InFlightTransferDto>) {
+        self.update_in_flight_sync(name, transfer);
+    }
+
+    /// Returns the shared console ring buffer for a managed CLA, if registered.
+    pub async fn console_buffer(&self, name: &str) -> Option<Arc<ClaConsoleBuffer>> {
+        let guard = self.managed_clas.read().await;
+        guard.get(name).map(|e| e.console.clone())
+    }
+
+    /// Returns current `Vec<ClaConfig>` in registration order.
+    pub async fn current_clas_config(&self) -> Vec<ClaConfig> {
+        let order = self.cla_order.read().await;
+        let map = self.managed_clas.read().await;
+        order
+            .iter()
+            .filter_map(|n| map.get(n).map(|e| e.config.clone()))
+            .collect()
+    }
+
+    /// Subscribes to console lines for a specific CLA if it exists.
+    pub async fn subscribe_console(
+        &self,
+        name: &str,
+    ) -> Option<tokio::sync::broadcast::Receiver<ClaConsoleEntry>> {
+        let map = self.managed_clas.read().await;
+        map.get(name).map(|e| e.console.subscribe())
+    }
+
+    /// Pushes a log line into a CLA's console buffer if it exists.
+    pub async fn push_console(&self, name: &str, tag: &str, line: impl Into<String>) {
+        let console_opt = {
+            let map = self.managed_clas.read().await;
+            map.get(name).map(|e| e.console.clone())
+        };
+        if let Some(console) = console_opt {
+            console.push(name, tag, line).await;
+        }
+    }
+
+    /// Subscribes to the shared 1 Hz telemetry broadcast channel (spawns a single background ticker per manager).
+    pub async fn subscribe_telemetry(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<Vec<ClaTelemetryItem>> {
+        let tx = self
+            .telemetry_tx
+            .get_or_init(|| async {
+                let (tx, _rx) = tokio::sync::broadcast::channel(16);
+                let mgr = self.clone();
+                let tx_clone = tx.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(1));
+                    loop {
+                        interval.tick().await;
+                        if tx_clone.receiver_count() == 0 {
+                            continue;
+                        }
+                        let clas = mgr.collect_telemetry_tick().await;
+                        let _ = tx_clone.send(clas);
+                    }
+                });
+                tx
+            })
+            .await;
+        tx.subscribe()
+    }
+
+    /// Snapshot of entry handles extracted under a short read lock so `.await` calls never hold `managed_clas`.
+    fn snapshot_entry_handles(&self, entry: &ManagedClaEntry) -> EntrySnapshotInput {
+        EntrySnapshotInput {
+            config: entry.config.clone(),
+            state: entry.state,
+            active_peer: entry.active_peer.clone(),
+            error_detail: entry.error_detail.clone(),
+            runtime_handle: entry.runtime_handle.clone(),
+            coordinator_status: entry.coordinator_status.clone(),
+            modem_supervisor: entry.modem_supervisor.clone(),
+            cat_rx: entry.cat_rx.clone(),
+            ptt_tracker: entry.ptt_tracker.clone(),
+            console: entry.console.clone(),
+            in_flight: self
+                .in_flight_map
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&entry.config.name).cloned())
+                .or_else(|| entry.in_flight.clone()),
+        }
+    }
+
+    /// Builds a `ClaSummaryItem` from an [`EntrySnapshotInput`] without holding any map lock.
+    async fn build_summary_item(snap: EntrySnapshotInput) -> ClaSummaryItem {
+        let tnc = if let Some(ref handle) = snap.runtime_handle {
+            handle.snapshot_tnc().await
+        } else {
+            TncTelemetryDto {
+                protocol: snap.config.cla_type.type_name().to_string(),
+                ..Default::default()
+            }
+        };
+        let cat = snap
+            .cat_rx
+            .as_ref()
+            .map(|rx| rx.borrow().clone())
+            .unwrap_or_default();
+        let modem_process = if let Some(ref sup) = snap.modem_supervisor {
+            sup.status().await
+        } else {
+            ModemProcessStatus::default()
+        };
+        let window = snap
+            .coordinator_status
+            .as_ref()
+            .map(|rx| rx.borrow().clone())
+            .unwrap_or_else(|| CoordinatorWindowStatus {
+                mode: if snap.config.schedule.is_some() {
+                    "scheduled".to_string()
+                } else {
+                    "manual".to_string()
+                },
+                ..Default::default()
+            });
+
+        // Derive PTT from CAT first, then TNC
+        let ptt_src = cat.ptt_tx.or_else(|| {
+            if tnc.online {
+                Some(snap.state == ClaOperationalState::Connected && snap.in_flight.is_some())
+            } else {
+                None
+            }
+        });
+        let ptt = match snap.ptt_tracker.lock() {
+            Ok(mut tracker) => tracker.update(ptt_src, Instant::now()),
+            Err(poisoned) => poisoned.into_inner().update(ptt_src, Instant::now()),
+        };
+
+        let queue = ClaQueueSummaryDto {
+            queued_bundles: usize::from(snap.in_flight.is_some()),
+            queued_bytes: snap
+                .in_flight
+                .as_ref()
+                .map_or(0, |f| f.total_bytes as usize),
+            min_ttl_sec: None,
+            high_queue_warning: false,
+            in_flight: snap.in_flight.clone(),
+        };
+
+        let cla_type_str = snap.config.cla_type.type_name().to_string();
+        let unidirectional = cla_type_str.eq_ignore_ascii_case("hqfbp");
+        let quick = recommended_quick_action(snap.state).to_string();
+
+        ClaSummaryItem {
+            name: snap.config.name.clone(),
+            cla_type: cla_type_str,
+            enabled: snap.config.enabled,
+            unidirectional,
+            effective_aliases: snap.config.effective_aliases(),
+            configured_aliases: snap.config.aliases.clone(),
+            state: snap.state,
+            active_peer: snap.active_peer,
+            error_detail: snap.error_detail,
+            window,
+            modem_process,
+            ptt,
+            cat,
+            tnc,
+            queue,
+            recommended_quick_action: quick,
+            config: snap.config,
+        }
+    }
+
+    /// Returns the priority-sorted Multi-CLA overview list.
+    pub async fn list_clas_overview(&self) -> ClaOverviewListResponse {
+        let snapshots: Vec<EntrySnapshotInput> = {
+            let guard = self.managed_clas.read().await;
+            guard
+                .values()
+                .map(|e| self.snapshot_entry_handles(e))
+                .collect()
+        };
+        let mut items = Vec::with_capacity(snapshots.len());
+        let mut summary = NodeLinkHealthSummary::default();
+
+        for snap in snapshots {
+            let item = Self::build_summary_item(snap).await;
+            if item.state.is_active() {
+                summary.active_count += 1;
+            } else if item.state == ClaOperationalState::IdleScheduled {
+                summary.scheduled_idle_count += 1;
+            } else if item.state == ClaOperationalState::Error {
+                summary.error_count += 1;
+            }
+            summary.total_queued_bundles += item.queue.queued_bundles;
+            items.push(item);
+        }
+
+        sort_clas_by_priority(&mut items);
+        ClaOverviewListResponse {
+            server_ts_ms: now_epoch_ms(),
+            node_summary: summary,
+            clas: items,
+        }
+    }
+
+    /// Returns detailed status, capabilities, and console backlog for a single CLA.
+    pub async fn get_cla_detail(&self, name: &str) -> Option<ClaDetailResponse> {
+        let inherited_callsign = self.root_callsign.read().await.clone();
+        let snap = {
+            let guard = self.managed_clas.read().await;
+            self.snapshot_entry_handles(guard.get(name)?)
+        };
+        let console_arc = snap.console.clone();
+        let has_cat = snap.config.cat_control.as_ref().is_some_and(|c| c.enabled);
+        let has_modem = snap
+            .config
+            .modem_process
+            .as_ref()
+            .is_some_and(|m| m.enabled);
+        let summary = Self::build_summary_item(snap).await;
+        let console_backlog = console_arc.snapshot(100).await;
+        let is_rf = matches!(
+            summary.cla_type.to_ascii_lowercase().as_str(),
+            "mercury-arq" | "mercury" | "ltp" | "hqfbp"
+        );
+        let capabilities = ClaCapabilitiesDto {
+            supports_kiss_set_hardware: summary
+                .tnc
+                .kiss_hw
+                .as_ref()
+                .is_some_and(|k| k.supports_set_hardware),
+            has_cat_rigctld: has_cat,
+            has_managed_modem: has_modem,
+            is_rf,
+            unidirectional: summary.unidirectional,
+            config_locked_by_session: summary.state.is_config_network_locked(),
+        };
+        let queue_items: Vec<ClaQueuedBundleDto> = Vec::new();
+        Some(ClaDetailResponse {
+            server_ts_ms: now_epoch_ms(),
+            summary,
+            inherited_callsign,
+            capabilities,
+            queue_items,
+            console_backlog,
+        })
+    }
+
+    /// Collects 1 Hz telemetry snapshots for all managed CLAs (for SSE `cla_telemetry`).
+    pub async fn collect_telemetry_tick(&self) -> Vec<ClaTelemetryItem> {
+        let snapshots: Vec<EntrySnapshotInput> = {
+            let guard = self.managed_clas.read().await;
+            guard
+                .values()
+                .map(|e| self.snapshot_entry_handles(e))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(snapshots.len());
+        let now_ms = now_epoch_ms();
+        for snap in snapshots {
+            let summary = Self::build_summary_item(snap).await;
+            out.push(ClaTelemetryItem {
+                name: summary.name,
+                sampled_at_ms: now_ms,
+                state: summary.state,
+                active_peer: summary.active_peer,
+                ptt: summary.ptt,
+                cat: summary.cat,
+                tnc: summary.tnc,
+                queue: summary.queue,
+            });
+        }
+        out
+    }
+
+    /// Opens an opportunistic contact window on a CLA.
+    pub async fn open_window(
+        &self,
+        name: &str,
+        peer: Option<String>,
+        duration: Duration,
+        until_drained: bool,
+    ) -> Result<(), String> {
+        let (coord_cmd, handle) = {
+            let guard = self.managed_clas.read().await;
+            let entry = guard
+                .get(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            if entry.state == ClaOperationalState::Disabled {
+                return Err("Cannot open window on a disabled CLA".to_string());
+            }
+            (entry.coordinator_cmd.clone(), entry.runtime_handle.clone())
+        };
+
+        if let Some(tx) = coord_cmd {
+            tx.send(CoordinatorCommand::OpenOpportunisticWindow {
+                callsign: peer.clone(),
+                duration,
+                until_drained,
+            })
+            .await
+            .map_err(|_| format!("Coordinator for CLA '{name}' is closed"))?;
+            self.push_console(
+                name,
+                "CMD",
+                format!(
+                    "Opening scheduled/opportunistic window (peer={}, duration={}s, until_drained={})",
+                    peer.as_deref().unwrap_or("default"),
+                    duration.as_secs(),
+                    until_drained
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+        if let Some(h) = handle {
+            h.open_window(peer.clone(), duration, until_drained).await?;
+            self.push_console(
+                name,
+                "CMD",
+                format!(
+                    "Opening manual window (peer={}, duration={}s, until_drained={})",
+                    peer.as_deref().unwrap_or("default"),
+                    duration.as_secs(),
+                    until_drained
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+        Err(format!("CLA '{name}' has no active runtime handle"))
+    }
+
+    /// Aborts active session/burst and transitions CLA to `PAUSED_BY_USER` (suspending crons).
+    pub async fn abort_cla(&self, name: &str) -> Result<(), String> {
+        let (coord_cmd, handle) = {
+            let mut guard = self.managed_clas.write().await;
+            let entry = guard
+                .get_mut(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            entry.state = ClaOperationalState::PausedByUser;
+            entry.active_peer = None;
+            (entry.coordinator_cmd.clone(), entry.runtime_handle.clone())
+        };
+
+        if let Some(tx) = coord_cmd {
+            let _ = tx.send(CoordinatorCommand::PauseByUser).await;
+        }
+        if let Some(h) = handle {
+            h.abort().await?;
+        }
+        Ok(())
+    }
+
+    /// Resumes schedule/readiness from `PAUSED_BY_USER`, `ERROR`, or `DISABLED`.
+    pub async fn resume_cla(&self, name: &str) -> Result<ClaOperationalState, String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let (was_disabled_unregistered, cfg_opt, coord_cmd, handle, next_state) = {
+            let mut guard = self.managed_clas.write().await;
+            let entry = guard
+                .get_mut(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            let was_disabled = !entry.config.enabled || entry.runtime_handle.is_none();
+            entry.config.enabled = true;
+            entry.error_detail = None;
+            let next = if entry.config.schedule.is_some() {
+                ClaOperationalState::IdleScheduled
+            } else {
+                ClaOperationalState::IdleManual
+            };
+            entry.state = next;
+            (
+                was_disabled,
+                was_disabled.then(|| entry.config.clone()),
+                entry.coordinator_cmd.clone(),
+                entry.runtime_handle.clone(),
+                next,
+            )
+        };
+
+        if was_disabled_unregistered
+            && handle.is_none()
+            && let Some(cfg) = cfg_opt
+            && let Some(ref factory) = *self.engine_factory.read().await
+        {
+            let root_cs = self.root_callsign.read().await.clone();
+            match factory.build_and_register(&cfg, root_cs.as_deref()).await {
+                Ok(built) => {
+                    let final_state = if built.initial_error.is_some() {
+                        ClaOperationalState::Error
+                    } else if cfg.schedule.is_some() {
+                        ClaOperationalState::IdleScheduled
+                    } else {
+                        ClaOperationalState::IdleManual
+                    };
+                    let mut guard = self.managed_clas.write().await;
+                    if let Some(entry) = guard.get_mut(name) {
+                        entry.runtime_handle = Some(built.runtime_handle);
+                        entry.coordinator_cmd = built.coordinator_cmd;
+                        entry.coordinator_status = built.coordinator_status;
+                        entry.modem_supervisor = built.modem_supervisor;
+                        entry.cat_rx = built.cat_rx;
+                        entry.cancel_tx = built.cancel_tx;
+                        entry.error_detail = built.initial_error;
+                        entry.state = final_state;
+                    }
+                    self.persist_if_configured().await?;
+                    return Ok(final_state);
+                }
+                Err(e) => {
+                    let mut guard = self.managed_clas.write().await;
+                    if let Some(entry) = guard.get_mut(name) {
+                        entry.state = ClaOperationalState::Error;
+                        entry.error_detail = Some(e.to_string());
+                    }
+                    return Err(format!("Failed to re-register CLA '{name}': {e}"));
+                }
+            }
+        }
+
+        if let Some(tx) = coord_cmd {
+            let _ = tx.send(CoordinatorCommand::Resume).await;
+        }
+        if let Some(h) = handle {
+            h.resume().await?;
+        }
+        if was_disabled_unregistered {
+            self.persist_if_configured().await?;
+        }
+        Ok(next_state)
+    }
+
+    /// Administratively disables a CLA (`DISABLED`), stopping its modem, coordinator, and CAT tasks.
+    pub async fn disable_cla(&self, name: &str) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let (handle, modem, cancel_tx, coord_cmd) = {
+            let mut guard = self.managed_clas.write().await;
+            let entry = guard
+                .get_mut(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            entry.config.enabled = false;
+            entry.state = ClaOperationalState::Disabled;
+            entry.active_peer = None;
+            entry.cat_rx = None;
+            entry.coordinator_status = None;
+            (
+                entry.runtime_handle.take(),
+                entry.modem_supervisor.take(),
+                entry.cancel_tx.take(),
+                entry.coordinator_cmd.take(),
+            )
+        };
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = coord_cmd {
+            let _ = tx.send(CoordinatorCommand::PauseByUser).await;
+        }
+        if let Some(h) = handle {
+            h.shutdown_and_unregister().await;
+        }
+        if let Some(m) = modem {
+            m.stop().await;
+        }
+        self.persist_if_configured().await?;
+        Ok(())
+    }
+
+    /// Restarts the managed external modem CLI subprocess for a CLA.
+    pub async fn restart_modem(&self, name: &str) -> Result<Option<u32>, String> {
+        let sup = {
+            let mut guard = self.managed_clas.write().await;
+            let entry = guard
+                .get_mut(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            let sup = entry
+                .modem_supervisor
+                .clone()
+                .ok_or_else(|| "No managed modem process configured for this CLA".to_string())?;
+            entry.state = ClaOperationalState::ModemStarting;
+            entry.error_detail = None;
+            sup
+        };
+        sup.restart().await
+    }
+
+    /// Sends a generic KISS `SetHardware (0x06)` or timing command to a CLA.
+    pub async fn apply_kiss_hardware(
+        &self,
+        name: &str,
+        req: KissHardwareRequest,
+    ) -> Result<(), String> {
+        let handle = {
+            let guard = self.managed_clas.read().await;
+            let entry = guard
+                .get(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            entry
+                .runtime_handle
+                .clone()
+                .ok_or_else(|| "CLA is not active".to_string())?
+        };
+        handle.apply_kiss_hardware(req).await
+    }
+
+    /// Sends a sanitized raw TNC command to a CLA and logs `[CMD]` to its console.
+    pub async fn send_raw_command(&self, name: &str, command: &str) -> Result<(), String> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err("Command must be 1..=128 characters".to_string());
+        }
+        if !trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+            return Err("Command contains disallowed control characters".to_string());
+        }
+        let (handle, console) = {
+            let guard = self.managed_clas.read().await;
+            let entry = guard
+                .get(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            let h = entry
+                .runtime_handle
+                .clone()
+                .ok_or_else(|| "CLA is not active".to_string())?;
+            (h, entry.console.clone())
+        };
+        console.push(name, "CMD", trimmed).await;
+        handle.send_raw_command(trimmed).await
+    }
+
+    /// Creates or updates a CLA configuration, enforcing soft session lock on active sessions
+    /// and unregistering existing CLA before re-registering on BPA.
+    pub async fn upsert_cla(
+        &self,
+        cfg: ClaConfig,
+        is_create: bool,
+        persist: bool,
+    ) -> Result<(), (u16, String)> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let name = cfg.name.clone();
+        let mut only_aliases_or_peers = false;
+        {
+            let guard = self.managed_clas.read().await;
+            if is_create && guard.contains_key(&name) {
+                return Err((409, format!("CLA '{name}' already exists")));
+            }
+            if !is_create {
+                let existing = guard
+                    .get(&name)
+                    .ok_or_else(|| (404, format!("CLA '{name}' not found")))?;
+                if existing.state.is_config_network_locked() {
+                    let mut old_norm = serde_json::to_value(&existing.config).unwrap_or_default();
+                    let mut new_norm = serde_json::to_value(&cfg).unwrap_or_default();
+                    if let (Some(o), Some(n)) = (old_norm.as_object_mut(), new_norm.as_object_mut())
+                    {
+                        o.remove("aliases");
+                        n.remove("aliases");
+                        o.remove("peers");
+                        n.remove("peers");
+                    }
+                    if old_norm != new_norm {
+                        return Err((
+                            409,
+                            "SESSION_ACTIVE_LOCK: End the active session before changing network ports or CLA engine".to_string(),
+                        ));
+                    }
+                    only_aliases_or_peers = true;
+                }
+            }
+        }
+
+        if only_aliases_or_peers {
+            {
+                let mut guard = self.managed_clas.write().await;
+                if let Some(existing) = guard.get_mut(&name) {
+                    existing.config.aliases = cfg.aliases;
+                    match (&mut existing.config.cla_type, &cfg.cla_type) {
+                        (
+                            crate::config::cla::ClaType::MercuryArq(old_m),
+                            crate::config::cla::ClaType::MercuryArq(new_m),
+                        ) => {
+                            old_m.peers = new_m.peers.clone();
+                        }
+                        (
+                            crate::config::cla::ClaType::TcpClv4(old_t),
+                            crate::config::cla::ClaType::TcpClv4(new_t),
+                        ) => {
+                            old_t.peers = new_t.peers.clone();
+                        }
+                        (
+                            crate::config::cla::ClaType::Other {
+                                config: old_cfg, ..
+                            },
+                            crate::config::cla::ClaType::Other {
+                                config: new_cfg, ..
+                            },
+                        ) => {
+                            if let (Some(o_obj), Some(n_obj)) =
+                                (old_cfg.as_object_mut(), new_cfg.as_object())
+                            {
+                                match n_obj.get("peers") {
+                                    Some(p) => {
+                                        o_obj.insert("peers".to_string(), p.clone());
+                                    }
+                                    None => {
+                                        o_obj.remove("peers");
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if persist {
+                self.persist_if_configured().await.map_err(|e| (500, e))?;
+            }
+            return Ok(());
+        }
+
+        // Unregister existing CLA BEFORE re-registering on Hardy BPA (avoids AlreadyExists).
+        if !is_create {
+            let (old_handle, old_modem, old_cancel, old_coord) = {
+                let mut guard = self.managed_clas.write().await;
+                if let Some(e) = guard.get_mut(&name) {
+                    (
+                        e.runtime_handle.take(),
+                        e.modem_supervisor.take(),
+                        e.cancel_tx.take(),
+                        e.coordinator_cmd.take(),
+                    )
+                } else {
+                    (None, None, None, None)
+                }
+            };
+            if let Some(cmd) = old_coord {
+                let _ = cmd.send(CoordinatorCommand::PauseByUser).await;
+            }
+            if let Some(tx) = old_cancel {
+                let _ = tx.send(true);
+            }
+            if let Some(h) = old_handle {
+                h.shutdown_and_unregister().await;
+            }
+            if let Some(m) = old_modem {
+                m.stop().await;
+            }
+        }
+
+        let mut entry = ManagedClaEntry::from_config(cfg.clone());
+        if cfg.enabled
+            && let Some(ref factory) = *self.engine_factory.read().await
+        {
+            let root_cs = self.root_callsign.read().await.clone();
+            match factory.build_and_register(&cfg, root_cs.as_deref()).await {
+                Ok(built) => {
+                    entry.runtime_handle = Some(built.runtime_handle);
+                    entry.coordinator_cmd = built.coordinator_cmd;
+                    entry.coordinator_status = built.coordinator_status;
+                    entry.modem_supervisor = built.modem_supervisor;
+                    entry.cat_rx = built.cat_rx;
+                    entry.cancel_tx = built.cancel_tx;
+                    if let Some(err) = built.initial_error {
+                        entry.state = ClaOperationalState::Error;
+                        entry.error_detail = Some(err);
+                    } else if entry.state == ClaOperationalState::ModemStarting {
+                        entry.state = if cfg.schedule.is_some() {
+                            ClaOperationalState::IdleScheduled
+                        } else {
+                            ClaOperationalState::IdleManual
+                        };
+                    }
+                }
+                Err(e) => {
+                    entry.state = ClaOperationalState::Error;
+                    entry.error_detail = Some(e.to_string());
+                }
+            }
+        }
+
+        self.register_managed_cla(entry).await;
+        if persist {
+            self.persist_if_configured().await.map_err(|e| (500, e))?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a CLA, unregisters it from BPA, and persists removal.
+    pub async fn delete_cla(&self, name: &str) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let removed = {
+            let mut guard = self.managed_clas.write().await;
+            guard.remove(name)
+        };
+        let Some(entry) = removed else {
+            return Err(format!("CLA '{name}' not found"));
+        };
+        self.cla_order.write().await.retain(|n| n != name);
+        if let Some(cmd) = entry.coordinator_cmd {
+            let _ = cmd.send(CoordinatorCommand::PauseByUser).await;
+        }
+        if let Some(tx) = entry.cancel_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(h) = entry.runtime_handle {
+            h.shutdown_and_unregister().await;
+        }
+        if let Some(sup) = entry.modem_supervisor {
+            sup.stop().await;
+        }
+        self.persist_if_configured().await?;
+        Ok(())
+    }
+
+    async fn persist_if_configured(&self) -> Result<(), String> {
+        let _persist_guard = self.persist_lock.lock().await;
+        let path_opt = self.config_path.read().await.clone();
+        let Some(path) = path_opt else {
+            return Ok(());
+        };
+        let clas = self.current_clas_config().await;
+        tokio::task::spawn_blocking(move || {
+            crate::config::HamConfig::persist_clas_atomic(&path, &clas)
+        })
+        .await
+        .map_err(|e| format!("Persistence task panicked: {e}"))?
+        .map_err(|e| {
+            warn!("Failed to persist CLAs: {e}");
+            format!("Failed to persist CLA configuration: {e}")
+        })
     }
 
     /// Registers a TCPCLv4 instance with a remote peer socket address.
@@ -292,5 +1180,173 @@ mod tests {
             err.to_string()
                 .contains("No configured CLA adapter found for peer 'UNKNOWN'")
         );
+    }
+
+    #[tokio::test]
+    async fn test_hot_lifecycle_upsert_disable_resume_delete() {
+        use crate::cla_supervisor::ClaBuiltRuntime;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct DummyCla;
+        #[hardy_async::async_trait]
+        impl hardy_bpa::cla::Cla for DummyCla {
+            async fn on_register(
+                &self,
+                _sink: Box<dyn hardy_bpa::cla::Sink>,
+                _node_ids: &[NodeId],
+                _max_bundle_size: Option<std::num::NonZeroU64>,
+            ) {
+            }
+            async fn on_unregister(&self) {}
+            async fn forward(
+                &self,
+                _lane: Option<u32>,
+                _cla_addr: &hardy_bpa::cla::ClaAddress,
+                _bundle_id: &hardy_bpv7::bundle::Id,
+                _data_len: u64,
+                _data: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::cla::Segment>,
+            ) -> hardy_bpa::cla::Result<hardy_bpa::cla::ForwardBundleResult> {
+                Ok(hardy_bpa::cla::ForwardBundleResult::NoNeighbour)
+            }
+        }
+        struct MockHandle {
+            unregistered: Arc<AtomicUsize>,
+        }
+        #[hardy_async::async_trait]
+        impl ClaRuntimeHandle for MockHandle {
+            async fn snapshot_tnc(&self) -> TncTelemetryDto {
+                TncTelemetryDto::default()
+            }
+            async fn shutdown_and_unregister(&self) {
+                self.unregistered.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct MockFactory {
+            built_count: Arc<AtomicUsize>,
+            unregistered_count: Arc<AtomicUsize>,
+            cancel_observed: Arc<AtomicBool>,
+        }
+        #[hardy_async::async_trait]
+        impl ClaEngineFactory for MockFactory {
+            async fn build_and_register(
+                &self,
+                _cfg: &ClaConfig,
+                _root_callsign: Option<&str>,
+            ) -> anyhow::Result<ClaBuiltRuntime> {
+                self.built_count.fetch_add(1, Ordering::SeqCst);
+                let (cancel_tx, mut cancel_rx) = watch::channel(false);
+                let flag = self.cancel_observed.clone();
+                tokio::spawn(async move {
+                    let _ = cancel_rx.changed().await;
+                    if *cancel_rx.borrow() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                });
+                Ok(ClaBuiltRuntime {
+                    cla: Arc::new(DummyCla),
+                    init: hardy_bpa::cla::ClaInit::default(),
+                    runtime_handle: Arc::new(MockHandle {
+                        unregistered: self.unregistered_count.clone(),
+                    }),
+                    coordinator_cmd: None,
+                    coordinator_status: None,
+                    modem_supervisor: None,
+                    cat_rx: None,
+                    cancel_tx: Some(cancel_tx),
+                    initial_error: None,
+                })
+            }
+        }
+
+        let built_count = Arc::new(AtomicUsize::new(0));
+        let unregistered_count = Arc::new(AtomicUsize::new(0));
+        let cancel_observed = Arc::new(AtomicBool::new(false));
+        let factory = Arc::new(MockFactory {
+            built_count: built_count.clone(),
+            unregistered_count: unregistered_count.clone(),
+            cancel_observed: cancel_observed.clone(),
+        });
+
+        let mgr = ClaManager::new();
+        mgr.configure_runtime(None, Some("STATA".to_string()), Some(factory))
+            .await;
+
+        let cfg = ClaConfig {
+            name: "test-cla".to_string(),
+            enabled: true,
+            aliases: vec![],
+            schedule: None,
+            policy: None,
+            modem_process: None,
+            cat_control: None,
+            cla_type: crate::config::cla::ClaType::Other {
+                cla_type: "custom".to_string(),
+                config: serde_json::json!({}),
+            },
+        };
+
+        mgr.upsert_cla(cfg.clone(), true, false).await.unwrap();
+        assert_eq!(built_count.load(Ordering::SeqCst), 1);
+
+        mgr.disable_cla("test-cla").await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(cancel_observed.load(Ordering::SeqCst));
+        assert_eq!(unregistered_count.load(Ordering::SeqCst), 1);
+
+        mgr.resume_cla("test-cla").await.unwrap();
+        assert_eq!(built_count.load(Ordering::SeqCst), 2);
+
+        mgr.delete_cla("test-cla").await.unwrap();
+        assert_eq!(unregistered_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_open_window_uses_coordinator_without_falling_through() {
+        struct DefaultUnsupportedHandle;
+        #[hardy_async::async_trait]
+        impl ClaRuntimeHandle for DefaultUnsupportedHandle {
+            async fn snapshot_tnc(&self) -> TncTelemetryDto {
+                TncTelemetryDto::default()
+            }
+            async fn shutdown_and_unregister(&self) {}
+        }
+
+        let mgr = ClaManager::new();
+        let (coord_tx, mut coord_rx) = mpsc::channel(4);
+        let mut entry = ManagedClaEntry::from_config(ClaConfig {
+            name: "sched-cla".to_string(),
+            enabled: true,
+            aliases: vec![],
+            schedule: None,
+            policy: None,
+            modem_process: None,
+            cat_control: None,
+            cla_type: crate::config::cla::ClaType::Other {
+                cla_type: "custom".to_string(),
+                config: serde_json::json!({}),
+            },
+        });
+        entry.state = ClaOperationalState::IdleScheduled;
+        entry.coordinator_cmd = Some(coord_tx);
+        entry.runtime_handle = Some(Arc::new(DefaultUnsupportedHandle));
+        mgr.register_managed_cla(entry).await;
+
+        mgr.open_window(
+            "sched-cla",
+            Some("STATB".to_string()),
+            Duration::from_secs(60),
+            false,
+        )
+        .await
+        .expect("coordinator should handle open_window without calling unsupported handle");
+
+        let cmd = coord_rx.recv().await.expect("expected coordinator command");
+        assert!(matches!(
+            cmd,
+            CoordinatorCommand::OpenOpportunisticWindow {
+                callsign: Some(ref cs),
+                duration,
+                until_drained: false,
+            } if cs == "STATB" && duration == Duration::from_secs(60)
+        ));
     }
 }

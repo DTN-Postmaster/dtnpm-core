@@ -265,6 +265,31 @@ impl CronExpr {
 
         None
     }
+
+    /// Computes up to `count` upcoming execution timestamps strictly after `after`.
+    #[must_use]
+    pub fn upcoming_windows(
+        &self,
+        after: time::OffsetDateTime,
+        count: usize,
+    ) -> Vec<time::OffsetDateTime> {
+        let step = if self.has_seconds() {
+            time::Duration::seconds(1)
+        } else {
+            time::Duration::minutes(1)
+        };
+        let mut out = Vec::with_capacity(count);
+        let mut cursor = after + step;
+        for _ in 0..count {
+            if let Some(next) = self.next_after(cursor) {
+                out.push(next);
+                cursor = next + step;
+            } else {
+                break;
+            }
+        }
+        out
+    }
 }
 
 // ── Field parsing ───────────────────────────────────────────────────
@@ -829,5 +854,20 @@ mod test {
     fn display_preserves_shortcut() {
         let c = parse_ok("@daily");
         assert_eq!(c.to_string(), "@daily");
+    }
+
+    #[test]
+    fn upcoming_windows_are_strictly_increasing() {
+        let expr = parse_ok("*/5 * * * *");
+        let t0 = time::OffsetDateTime::parse(
+            "2026-01-01T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let wins = expr.upcoming_windows(t0, 3);
+        assert_eq!(wins.len(), 3);
+        assert!(wins[0] > t0);
+        assert!(wins[1] > wins[0]);
+        assert!(wins[2] > wins[1]);
     }
 }

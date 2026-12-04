@@ -19,6 +19,17 @@ pub trait PeerObserver: Send + Sync {
     /// Called after a deferred CLA transfer completes (`TransferOutcome::Completed`)
     /// and Hardy BPA has returned any retained bundle to `Waiting`.
     fn on_transfer_completed(&self, _bundle_id: &Id) {}
+    /// Called during `Cla::forward` as bytes are read by the underlying CLA.
+    fn on_transfer_progress(
+        &self,
+        _cla_name: &str,
+        _bundle_id: &Id,
+        _sent_bytes: u64,
+        _total_len: u64,
+    ) {
+    }
+    /// Called when `Cla::forward` finishes (regardless of outcome).
+    fn on_transfer_finished(&self, _cla_name: &str, _bundle_id: &Id) {}
 }
 
 /// [`Cla`] wrapper delegating all operations to `inner` while wrapping its
@@ -92,9 +103,52 @@ impl Cla for ObservedCla {
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> ClaResult<ForwardBundleResult> {
-        self.inner
-            .forward(lane, cla_addr, bundle_id, total_len, stream)
-            .await
+        self.observer
+            .on_transfer_progress(&self.cla_name, bundle_id, 0, total_len);
+        let mut metered = MeteredSegmentReceiver {
+            inner: stream,
+            cla_name: &self.cla_name,
+            bundle_id,
+            total_len,
+            sent_bytes: 0,
+            observer: &*self.observer,
+        };
+        let res = self
+            .inner
+            .forward(lane, cla_addr, bundle_id, total_len, &mut metered)
+            .await;
+        self.observer
+            .on_transfer_finished(&self.cla_name, bundle_id);
+        res
+    }
+}
+
+struct MeteredSegmentReceiver<'a> {
+    inner: &'a mut dyn Receiver<Segment>,
+    cla_name: &'a str,
+    bundle_id: &'a Id,
+    total_len: u64,
+    sent_bytes: u64,
+    observer: &'a dyn PeerObserver,
+}
+
+#[async_trait]
+impl Receiver<Segment> for MeteredSegmentReceiver<'_> {
+    async fn recv(&mut self) -> std::result::Result<Segment, hardy_bpa::stream::RecvError> {
+        let seg = self.inner.recv().await?;
+        let chunk_len = match &seg {
+            Segment::Next(b) | Segment::Final(b) => b.len() as u64,
+        };
+        if chunk_len > 0 {
+            self.sent_bytes = self.sent_bytes.saturating_add(chunk_len);
+            self.observer.on_transfer_progress(
+                self.cla_name,
+                self.bundle_id,
+                self.sent_bytes,
+                self.total_len,
+            );
+        }
+        Ok(seg)
     }
 }
 
