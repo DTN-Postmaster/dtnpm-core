@@ -196,6 +196,112 @@ pub fn normalize_peer_node(input: &str) -> String {
     format!("dtn://{node_clean}/")
 }
 
+/// Returns `true` if `source` is the local station's `/chat` endpoint
+/// (i.e. `dtn://<local_node>/chat`).
+pub fn is_local_chat_source(source: &hardy_bpv7::eid::Eid, local_node_id: &str) -> bool {
+    let norm_local = normalize_peer_node(local_node_id);
+    let Ok(local_eid) = norm_local.parse::<hardy_bpv7::eid::Eid>() else {
+        return false;
+    };
+    matches!(
+        (source, &local_eid),
+        (
+            hardy_bpv7::eid::Eid::Dtn {
+                node_name: src_node,
+                service_name: src_service,
+            },
+            hardy_bpv7::eid::Eid::Dtn {
+                node_name: local_node,
+                ..
+            },
+        ) if src_service.as_ref() == "chat" && src_node == local_node
+    )
+}
+
+impl ChatMessage {
+    /// Builds an outbound [`ChatMessage`] from a BPv7 bundle, its decoded text
+    /// content, and its authentication status.
+    pub fn outbound_from_bundle(
+        bundle: &hardy_bpv7::bundle::Bundle,
+        content: String,
+        auth_status: String,
+    ) -> Self {
+        let dest_str = bundle.primary.destination.to_string();
+        let conversation_peer = normalize_chat_target(&dest_str);
+
+        let dt = bundle
+            .primary
+            .id
+            .timestamp
+            .as_datetime()
+            .unwrap_or_else(OffsetDateTime::now_utc);
+        let created_at = dt
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| dt.to_string());
+        let timestamp = i64::try_from(dt.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+        let clamped_secs = bundle.primary.lifetime.as_secs().min(365 * 86_400);
+        let expiry_timestamp = timestamp.saturating_add(
+            i64::try_from(clamped_secs)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1000),
+        );
+
+        Self {
+            id: bundle.primary.id.to_key(),
+            conversation_peer,
+            sender_eid: bundle.primary.id.source.to_string(),
+            recipient_eid: dest_str,
+            content,
+            direction: "outbound".to_string(),
+            status: "sent".to_string(),
+            is_read: true,
+            is_sticky: false,
+            timestamp,
+            expiry_timestamp,
+            created_at,
+            auth_status,
+            delivery_status: None,
+            delivery_reason: None,
+            delivery_updated_at: None,
+        }
+    }
+}
+
+/// Parses a raw serialized BPv7 bundle and builds an outbound [`ChatMessage`]
+/// if its source EID is the local station's `/chat` endpoint.
+pub fn chat_message_from_raw_bundle(raw: &[u8], local_node_id: &str) -> Option<ChatMessage> {
+    let parsed = hardy_bpv7::parse::parse(bytes::Bytes::copy_from_slice(raw)).ok()?;
+    let source = &parsed.bundle.primary.id.source;
+    if !is_local_chat_source(source, local_node_id) {
+        return None;
+    }
+
+    let payload_bytes = parsed
+        .bundle
+        .blocks
+        .get(&1)
+        .and_then(|b| b.payload(&parsed.data))
+        .unwrap_or(&[]);
+    let content = String::from_utf8_lossy(payload_bytes).into_owned();
+
+    // Only mark as valid when a BIB block explicitly covers payload block #1.
+    let has_payload_bib = parsed
+        .bibs
+        .values()
+        .any(|ops| ops.operations().contains_key(&1));
+    let auth_status = if has_payload_bib {
+        "valid".to_string()
+    } else {
+        "unsigned".to_string()
+    };
+
+    Some(ChatMessage::outbound_from_bundle(
+        &parsed.bundle,
+        content,
+        auth_status,
+    ))
+}
+
 /// Normalizes a target into a chat service endpoint according to chat rules:
 /// - If starting with "dtn://", checks if there is a service component.
 ///   If no service, appends "/chat".
@@ -693,6 +799,26 @@ impl InternalStorage {
 
     /// Inserts or replaces a chat message.
     pub fn insert_chat_message(&self, msg: &ChatMessage) -> anyhow::Result<()> {
+        let _ = self.insert_chat_message_inner(msg, false)?;
+        Ok(())
+    }
+
+    /// Alias for insert_chat_message for backwards compatibility.
+    pub fn insert_message(&self, msg: &ChatMessage) -> anyhow::Result<()> {
+        self.insert_chat_message(msg)
+    }
+
+    /// Idempotently inserts a chat message if its bundle ID is not already present.
+    /// Returns `true` if a new row was inserted, `false` if it already existed.
+    pub fn insert_chat_message_if_absent(&self, msg: &ChatMessage) -> anyhow::Result<bool> {
+        self.insert_chat_message_inner(msg, true)
+    }
+
+    fn insert_chat_message_inner(
+        &self,
+        msg: &ChatMessage,
+        ignore_if_exists: bool,
+    ) -> anyhow::Result<bool> {
         let estimated_size = (msg.content.len() + 256) as u64;
         self.ensure_capacity(estimated_size)?;
 
@@ -701,20 +827,31 @@ impl InternalStorage {
             .lock()
             .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
 
-        // Ensure the conversation peer is recorded in chat_conversations
         conn.execute(
             "INSERT OR IGNORE INTO chat_conversations (peer, created_at) VALUES (?1, ?2)",
             params![msg.conversation_peer, msg.created_at],
         )?;
 
-        conn.execute(
+        let sql = if ignore_if_exists {
+            r#"
+            INSERT OR IGNORE INTO chat_messages (
+                id, conversation_peer, sender_eid, recipient_eid, content,
+                direction, status, is_read, is_sticky, timestamp, expiry_timestamp, created_at,
+                auth_status, delivery_status, delivery_reason, delivery_updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "#
+        } else {
             r#"
             INSERT OR REPLACE INTO chat_messages (
                 id, conversation_peer, sender_eid, recipient_eid, content,
                 direction, status, is_read, is_sticky, timestamp, expiry_timestamp, created_at,
                 auth_status, delivery_status, delivery_reason, delivery_updated_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-            "#,
+            "#
+        };
+
+        let changed = conn.execute(
+            sql,
             params![
                 msg.id,
                 msg.conversation_peer,
@@ -735,12 +872,7 @@ impl InternalStorage {
                 msg.delivery_updated_at,
             ],
         )?;
-        Ok(())
-    }
-
-    /// Alias for insert_chat_message for backwards compatibility.
-    pub fn insert_message(&self, msg: &ChatMessage) -> anyhow::Result<()> {
-        self.insert_chat_message(msg)
+        Ok(changed > 0)
     }
 
     /// Explicitly creates and persists a conversation thread even before any message is sent.
@@ -2820,5 +2952,74 @@ mod tests {
         let fetched = storage.get_chat_message("chat-lookup-1").unwrap().unwrap();
         assert_eq!(fetched.id, "chat-lookup-1");
         assert_eq!(fetched.content, "lookup");
+    }
+
+    #[test]
+    fn test_is_local_chat_source_and_raw_bundle_mirroring() {
+        use crate::security::{Direction, KeyEntry, sign_bundle_with_key};
+        use hardy_bpv7::builder::Builder;
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use hardy_bpv7::eid::Eid;
+
+        let local_chat: Eid = "dtn://stata/chat".parse().unwrap();
+        let foreign_chat: Eid = "dtn://statb/chat".parse().unwrap();
+        let local_files: Eid = "dtn://stata/files".parse().unwrap();
+
+        assert!(is_local_chat_source(&local_chat, "dtn://stata/"));
+        assert!(is_local_chat_source(&local_chat, "stata"));
+        assert!(!is_local_chat_source(&foreign_chat, "dtn://stata/"));
+        assert!(!is_local_chat_source(&local_files, "dtn://stata/"));
+
+        let dest: Eid = "dtn://statb/chat".parse().unwrap();
+        let (unsigned_bundle, unsigned_bin) = Builder::new(local_chat.clone(), dest.clone())
+            .with_payload("hello from dtnsend".as_bytes().into())
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .unwrap();
+
+        let msg = chat_message_from_raw_bundle(&unsigned_bin, "dtn://stata/").unwrap();
+        assert_eq!(msg.id, unsigned_bundle.primary.id.to_key());
+        assert_eq!(msg.sender_eid, "dtn://stata/chat");
+        assert_eq!(msg.recipient_eid, "dtn://statb/chat");
+        assert_eq!(msg.conversation_peer, "dtn://statb/chat");
+        assert_eq!(msg.content, "hello from dtnsend");
+        assert_eq!(msg.direction, "outbound");
+        assert_eq!(msg.auth_status, "unsigned");
+
+        // BIB-signed bundle -> auth_status == "valid"
+        let key = KeyEntry {
+            id: "k1".to_string(),
+            direction: Direction::Outbound,
+            pattern: "dtn://statb/*".to_string(),
+            secret: vec![0xAB; 32],
+            label: None,
+            created_at: "2026-12-06T00:00:00Z".to_string(),
+        };
+        let (signed_bundle, signed_raw) = Builder::new(local_chat, dest.clone())
+            .with_payload("signed dtnsend".as_bytes().into())
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let signed_bin = sign_bundle_with_key(&signed_bundle, &signed_raw, &key, None).unwrap();
+        let signed_msg = chat_message_from_raw_bundle(&signed_bin, "dtn://stata/").unwrap();
+        assert_eq!(signed_msg.auth_status, "valid");
+        assert_eq!(signed_msg.content, "signed dtnsend");
+
+        // Foreign /chat source must be ignored
+        let (_foreign_bundle, foreign_bin) = Builder::new(foreign_chat, dest)
+            .with_payload("relayed".as_bytes().into())
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .unwrap();
+        assert!(chat_message_from_raw_bundle(&foreign_bin, "dtn://stata/").is_none());
+
+        // Idempotent insert_chat_message_if_absent
+        let storage = InternalStorage::new_in_memory().unwrap();
+        assert!(storage.insert_chat_message_if_absent(&msg).unwrap());
+        assert!(!storage.insert_chat_message_if_absent(&msg).unwrap());
+        let rows = storage
+            .get_conversation_messages("dtn://statb/chat")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
     }
 }
