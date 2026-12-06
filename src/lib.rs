@@ -4,6 +4,7 @@
 //! `MockBpa`), radio link pacing (`pacing`), storage/inspection utilities, BPsec keystores,
 //! configuration types, contact scheduling, and service/route management.
 
+pub mod atlas;
 pub mod basket;
 pub mod bpa_client;
 pub mod bundle_inspector;
@@ -15,6 +16,7 @@ pub mod cli_security;
 pub mod config;
 pub mod coordinator;
 pub mod duration;
+pub mod heard_store;
 pub mod iam;
 pub mod internal_storage;
 pub mod kiss_hw;

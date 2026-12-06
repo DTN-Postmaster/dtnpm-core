@@ -53,6 +53,10 @@ pub struct HamConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rego_routing: Option<RegoRoutingYamlConfig>,
 
+    /// Built-in `/atlas` neighbor, beacon, alias, and contact directory service.
+    #[serde(default)]
+    pub atlas: AtlasYamlConfig,
+
     /// SenML telemetry and dashboard configuration.
     #[serde(default)]
     pub senml: Option<SenmlConfig>,
@@ -88,6 +92,7 @@ impl Default for HamConfig {
             routes: Vec::new(),
             senml: None,
             rego_routing: None,
+            atlas: AtlasYamlConfig::default(),
             rfc9171_validity: Some(Rfc9171ValidityConfig::default()),
             auth: AuthConfig::default(),
             tls: TlsConfig::default(),
@@ -624,6 +629,90 @@ pub struct AnsrvrYamlConfig {
     pub max_payload_bytes: u64,
     /// Minimum interval in seconds between `CQ` announcements per sender (default `5`).
     pub cq_rate_limit_secs: u64,
+}
+
+/// Configuration for the built-in `/atlas` directory and heard-station service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct AtlasYamlConfig {
+    /// Enable the DTN `/atlas` service (default `true`). Passive local collection always runs.
+    pub enabled: bool,
+    /// Local DTN service name (default `"atlas"`).
+    #[serde(alias = "service_name")]
+    pub service_name: String,
+    /// Optional local Maidenhead grid square advertised in Atlas responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<String>,
+    /// Default retention TTL for heard-station observations in seconds (default `604800` = 7 days).
+    #[serde(alias = "heard_ttl_secs")]
+    pub heard_ttl_secs: u64,
+    /// Maximum heard-station entries retained in SQLite (LRU eviction above cap, default `1024`).
+    #[serde(alias = "max_heard_entries")]
+    pub max_heard_entries: usize,
+    /// Maximum encoded DTN reply payload size in bytes (default `2048`).
+    #[serde(alias = "max_reply_bytes")]
+    pub max_reply_bytes: usize,
+    /// Minimum interval in seconds between `/atlas` replies per remote source EID (default `10`).
+    #[serde(alias = "rate_limit_secs")]
+    pub rate_limit_secs: u64,
+    /// Expose heard stations in remote `/atlas` replies (default `true`).
+    #[serde(alias = "expose_heard")]
+    pub expose_heard: bool,
+    /// Expose node and CLA aliases in remote `/atlas` replies (default `true`).
+    #[serde(alias = "expose_aliases")]
+    pub expose_aliases: bool,
+    /// Expose declared/scheduled contacts in remote `/atlas` replies (default `true`).
+    #[serde(alias = "expose_contacts")]
+    pub expose_contacts: bool,
+    /// Expose active ANSRVR group names/counts in remote `/atlas` replies (default `true`).
+    #[serde(alias = "expose_groups")]
+    pub expose_groups: bool,
+    /// Expose static routes in remote `/atlas` replies (default `true`).
+    #[serde(alias = "expose_routes")]
+    pub expose_routes: bool,
+    /// Callsigns or EIDs excluded from remote `/atlas` contact/route exposure.
+    #[serde(
+        default,
+        alias = "exclude_contacts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub exclude_contacts: Vec<String>,
+    /// Callsigns or EIDs excluded from remote `/atlas` heard-station exposure.
+    #[serde(
+        default,
+        alias = "exclude_heard",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub exclude_heard: Vec<String>,
+    /// ANSRVR group names excluded from remote `/atlas` group exposure.
+    #[serde(
+        default,
+        alias = "exclude_groups",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub exclude_groups: Vec<String>,
+}
+
+impl Default for AtlasYamlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            service_name: "atlas".to_string(),
+            grid: None,
+            heard_ttl_secs: 7 * 86_400,
+            max_heard_entries: 1024,
+            max_reply_bytes: 2048,
+            rate_limit_secs: 10,
+            expose_heard: true,
+            expose_aliases: true,
+            expose_contacts: true,
+            expose_groups: true,
+            expose_routes: true,
+            exclude_contacts: Vec::new(),
+            exclude_heard: Vec::new(),
+            exclude_groups: Vec::new(),
+        }
+    }
 }
 
 impl Default for AnsrvrYamlConfig {

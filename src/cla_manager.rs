@@ -123,6 +123,29 @@ pub struct ClaManager {
     in_flight_map: Arc<std::sync::Mutex<HashMap<String, InFlightTransferDto>>>,
     initialized: Arc<std::sync::atomic::AtomicBool>,
     telemetry_tx: Arc<tokio::sync::OnceCell<tokio::sync::broadcast::Sender<Vec<ClaTelemetryItem>>>>,
+    heard_store: Arc<RwLock<Option<Arc<crate::heard_store::HeardStore>>>>,
+}
+
+/// Read-only CLA peer summary used by [`crate::atlas::AtlasDirectory`].
+#[derive(Debug, Clone)]
+pub struct AtlasConfiguredPeer {
+    pub target: String,
+    pub node_id: Option<String>,
+    pub schedule: Option<crate::config::cla::ScheduleConfig>,
+}
+
+/// Read-only CLA summary used by [`crate::atlas::AtlasDirectory`].
+#[derive(Debug, Clone)]
+pub struct AtlasClaSummary {
+    pub name: String,
+    pub cla_type: String,
+    pub advertise: bool,
+    pub effective_aliases: Vec<String>,
+    pub state: ClaOperationalState,
+    pub active_peer: Option<String>,
+    pub cla_schedule: Option<crate::config::cla::ScheduleConfig>,
+    pub coordinator_status: Option<CoordinatorWindowStatus>,
+    pub configured_peers: Vec<AtlasConfiguredPeer>,
 }
 
 struct EntrySnapshotInput {
@@ -1104,6 +1127,133 @@ impl ClaManager {
 
         anyhow::bail!("No configured CLA adapter found for peer '{}'", target_str)
     }
+
+    /// Attaches the persistent [`crate::heard_store::HeardStore`] to this manager.
+    pub async fn set_heard_store(&self, store: Arc<crate::heard_store::HeardStore>) {
+        *self.heard_store.write().await = Some(store);
+    }
+
+    /// Returns the attached [`crate::heard_store::HeardStore`], if initialized.
+    pub async fn heard_store(&self) -> Option<Arc<crate::heard_store::HeardStore>> {
+        self.heard_store.read().await.clone()
+    }
+
+    /// Records a heard-station observation if a [`crate::heard_store::HeardStore`] is attached.
+    pub async fn record_heard(&self, obs: crate::heard_store::HeardObservation) {
+        if let Some(store) = self.heard_store().await
+            && let Err(e) = store.record(obs)
+        {
+            warn!("Failed to record heard observation: {e}");
+        }
+    }
+
+    /// Returns a read-only snapshot of all managed CLAs, their aliases, schedules, and declared peers.
+    pub async fn atlas_cla_snapshot(&self) -> Vec<AtlasClaSummary> {
+        let entries = self.managed_clas.read().await;
+        let order = self.cla_order.read().await;
+
+        let mut out = Vec::with_capacity(entries.len());
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+
+        let mut push_entry = |name: &str, entry: &ManagedClaEntry| {
+            let coord = entry
+                .coordinator_status
+                .as_ref()
+                .map(|rx| rx.borrow().clone());
+            let configured_peers = extract_configured_peers(&entry.config.cla_type);
+            out.push(AtlasClaSummary {
+                name: name.to_string(),
+                cla_type: entry.config.cla_type.type_name().to_string(),
+                advertise: entry.config.advertise,
+                effective_aliases: entry.config.effective_aliases(),
+                state: entry.state,
+                active_peer: entry.active_peer.clone(),
+                cla_schedule: entry.config.schedule.clone(),
+                coordinator_status: coord,
+                configured_peers,
+            });
+        };
+
+        for name in order.iter() {
+            if let Some(entry) = entries.get(name) {
+                seen.insert(name.clone());
+                push_entry(name, entry);
+            }
+        }
+        for (name, entry) in entries.iter() {
+            if !seen.contains(name) {
+                push_entry(name, entry);
+            }
+        }
+        out
+    }
+}
+
+fn extract_configured_peers(cla_type: &crate::config::cla::ClaType) -> Vec<AtlasConfiguredPeer> {
+    use crate::config::cla::ClaType;
+    match cla_type {
+        ClaType::TcpClv4(cfg) => cfg
+            .peers
+            .as_ref()
+            .map(|peers| {
+                peers
+                    .iter()
+                    .map(|addr| AtlasConfiguredPeer {
+                        target: addr.clone(),
+                        node_id: None,
+                        schedule: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ClaType::MercuryArq(cfg) => cfg
+            .peers
+            .iter()
+            .map(|p| AtlasConfiguredPeer {
+                target: p.callsign.to_ascii_uppercase(),
+                node_id: Some(p.effective_node_id()),
+                schedule: p.schedule.clone(),
+            })
+            .collect(),
+        ClaType::Other { config, .. } => config
+            .get("peers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        if let Some(s) = item.as_str() {
+                            return Some(AtlasConfiguredPeer {
+                                target: s.to_string(),
+                                node_id: None,
+                                schedule: None,
+                            });
+                        }
+                        let obj = item.as_object()?;
+                        let target = obj
+                            .get("callsign")
+                            .or_else(|| obj.get("address"))
+                            .or_else(|| obj.get("node-id"))
+                            .or_else(|| obj.get("node_id"))
+                            .and_then(|v| v.as_str())?
+                            .to_string();
+                        let node_id = obj
+                            .get("node-id")
+                            .or_else(|| obj.get("node_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let schedule = obj
+                            .get("schedule")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        Some(AtlasConfiguredPeer {
+                            target,
+                            node_id,
+                            schedule,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
@@ -1273,6 +1423,7 @@ mod tests {
         let cfg = ClaConfig {
             name: "test-cla".to_string(),
             enabled: true,
+            advertise: true,
             aliases: vec![],
             schedule: None,
             policy: None,
@@ -1315,6 +1466,7 @@ mod tests {
         let mut entry = ManagedClaEntry::from_config(ClaConfig {
             name: "sched-cla".to_string(),
             enabled: true,
+            advertise: true,
             aliases: vec![],
             schedule: None,
             policy: None,

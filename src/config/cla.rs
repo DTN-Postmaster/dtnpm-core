@@ -131,6 +131,9 @@ pub struct ClaConfig {
     /// Administrative enable flag (`false` -> `DISABLED` state).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
+    /// Whether this CLA and its peers/aliases may be advertised in `/atlas` responses (default `true`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub advertise: bool,
     /// Specific CLA type and configuration.
     #[serde(flatten)]
     pub cla_type: ClaType,

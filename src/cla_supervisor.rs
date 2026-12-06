@@ -873,6 +873,7 @@ mod tests {
         let cfg = ClaConfig {
             name: "mercury-a".to_string(),
             enabled: true,
+            advertise: true,
             cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
                 control_addr: "127.0.0.1:8300".parse().unwrap(),
                 data_addr: "127.0.0.1:8300".parse().unwrap(),
