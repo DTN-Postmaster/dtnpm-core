@@ -62,6 +62,23 @@ impl ClaOperationalState {
             Self::Listening | Self::Connecting | Self::Connected | Self::Draining
         )
     }
+
+    /// Returns the canonical `snake_case` identifier for this operational state.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::ModemStarting => "modem_starting",
+            Self::IdleScheduled => "idle_scheduled",
+            Self::IdleManual => "idle_manual",
+            Self::Listening => "listening",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Draining => "draining",
+            Self::PausedByUser => "paused_by_user",
+            Self::Error => "error",
+        }
+    }
 }
 
 /// A single line in a CLA's live TNC/Modem/CAT console backlog.

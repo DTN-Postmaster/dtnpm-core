@@ -54,6 +54,7 @@ operator_allowed_post(path) {
     path in [
         "/api/v1/bundles",
         "/api/v1/bundles/inject",
+        "/api/v1/atlas/query",
         "/api/v1/chat/messages",
         "/api/v1/files/upload",
         "/api/chat/v1/messages",

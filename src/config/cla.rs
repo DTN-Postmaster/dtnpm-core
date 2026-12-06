@@ -337,6 +337,9 @@ pub struct MercuryArqHamConfig {
     /// Connect handshake timeout (default: 30s).
     #[serde(with = "crate::duration::serde_duration_opt", default)]
     pub connect_timeout: Option<std::time::Duration>,
+    /// Enable Mercury `MONITOR ON` passive RF / beacon listening (default: true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub monitor_beacons: bool,
     /// Configured peers and contact schedules.
     pub peers: Vec<MercuryPeerHamConfig>,
 }
@@ -351,6 +354,7 @@ impl Default for MercuryArqHamConfig {
             idle_timeout: None,
             grace_period: Some(std::time::Duration::from_secs(30)),
             connect_timeout: Some(std::time::Duration::from_secs(30)),
+            monitor_beacons: true,
             peers: Vec::new(),
         }
     }

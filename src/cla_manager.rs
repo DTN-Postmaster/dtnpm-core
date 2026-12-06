@@ -799,6 +799,8 @@ impl ClaManager {
                         n.remove("aliases");
                         o.remove("peers");
                         n.remove("peers");
+                        o.remove("advertise");
+                        n.remove("advertise");
                     }
                     if old_norm != new_norm {
                         return Err((
@@ -816,6 +818,7 @@ impl ClaManager {
                 let mut guard = self.managed_clas.write().await;
                 if let Some(existing) = guard.get_mut(&name) {
                     existing.config.aliases = cfg.aliases;
+                    existing.config.advertise = cfg.advertise;
                     match (&mut existing.config.cla_type, &cfg.cla_type) {
                         (
                             crate::config::cla::ClaType::MercuryArq(old_m),
@@ -1140,17 +1143,19 @@ impl ClaManager {
 
     /// Records a heard-station observation if a [`crate::heard_store::HeardStore`] is attached.
     pub async fn record_heard(&self, obs: crate::heard_store::HeardObservation) {
-        if let Some(store) = self.heard_store().await
-            && let Err(e) = store.record(obs)
-        {
-            warn!("Failed to record heard observation: {e}");
+        if let Some(store) = self.heard_store().await {
+            match tokio::task::spawn_blocking(move || store.record(obs)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("Failed to record heard observation: {e}"),
+                Err(e) => warn!("Heard observation task failed: {e}"),
+            }
         }
     }
 
     /// Returns a read-only snapshot of all managed CLAs, their aliases, schedules, and declared peers.
     pub async fn atlas_cla_snapshot(&self) -> Vec<AtlasClaSummary> {
-        let entries = self.managed_clas.read().await;
         let order = self.cla_order.read().await;
+        let entries = self.managed_clas.read().await;
 
         let mut out = Vec::with_capacity(entries.len());
         let mut seen = std::collections::HashSet::with_capacity(entries.len());
@@ -1198,10 +1203,13 @@ fn extract_configured_peers(cla_type: &crate::config::cla::ClaType) -> Vec<Atlas
             .map(|peers| {
                 peers
                     .iter()
-                    .map(|addr| AtlasConfiguredPeer {
-                        target: addr.clone(),
-                        node_id: None,
-                        schedule: None,
+                    .filter_map(|addr| {
+                        let trimmed = addr.trim();
+                        (!trimmed.is_empty()).then(|| AtlasConfiguredPeer {
+                            target: trimmed.to_string(),
+                            node_id: None,
+                            schedule: None,
+                        })
                     })
                     .collect()
             })
@@ -1209,10 +1217,13 @@ fn extract_configured_peers(cla_type: &crate::config::cla::ClaType) -> Vec<Atlas
         ClaType::MercuryArq(cfg) => cfg
             .peers
             .iter()
-            .map(|p| AtlasConfiguredPeer {
-                target: p.callsign.to_ascii_uppercase(),
-                node_id: Some(p.effective_node_id()),
-                schedule: p.schedule.clone(),
+            .filter_map(|p| {
+                let trimmed = p.callsign.trim();
+                (!trimmed.is_empty()).then(|| AtlasConfiguredPeer {
+                    target: trimmed.to_ascii_uppercase(),
+                    node_id: Some(p.effective_node_id()),
+                    schedule: p.schedule.clone(),
+                })
             })
             .collect(),
         ClaType::Other { config, .. } => config
@@ -1222,8 +1233,9 @@ fn extract_configured_peers(cla_type: &crate::config::cla::ClaType) -> Vec<Atlas
                 arr.iter()
                     .filter_map(|item| {
                         if let Some(s) = item.as_str() {
-                            return Some(AtlasConfiguredPeer {
-                                target: s.to_string(),
+                            let trimmed = s.trim();
+                            return (!trimmed.is_empty()).then(|| AtlasConfiguredPeer {
+                                target: trimmed.to_string(),
                                 node_id: None,
                                 schedule: None,
                             });
@@ -1235,7 +1247,11 @@ fn extract_configured_peers(cla_type: &crate::config::cla::ClaType) -> Vec<Atlas
                             .or_else(|| obj.get("node-id"))
                             .or_else(|| obj.get("node_id"))
                             .and_then(|v| v.as_str())?
+                            .trim()
                             .to_string();
+                        if target.is_empty() {
+                            return None;
+                        }
                         let node_id = obj
                             .get("node-id")
                             .or_else(|| obj.get("node_id"))

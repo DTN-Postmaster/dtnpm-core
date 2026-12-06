@@ -6,6 +6,28 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Minimum and maximum bounds for `HeardStore` capacity and TTL.
+pub const MIN_HEARD_ENTRIES: usize = 16;
+pub const MAX_HEARD_ENTRIES: usize = 65_536;
+pub const MIN_HEARD_TTL_SECS: u64 = 60;
+pub const MAX_HEARD_TTL_SECS: u64 = 365 * 86_400;
+
+const MAX_BEACON_META_KEYS: usize = 32;
+const MAX_META_KEY_LEN: usize = 64;
+const MAX_META_VAL_LEN: usize = 256;
+const MAX_CLOCK_SKEW_MS: i64 = 300_000;
+
+fn sanitize_bounded_str(raw: &str, max_len: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_len)
+        .collect();
+    cleaned
+}
 
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -197,12 +219,14 @@ impl HeardStore {
         max_entries: usize,
         default_ttl_secs: u64,
     ) -> anyhow::Result<Self> {
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         conn.execute_batch(HEARD_SCHEMA_SQL)
             .context("Failed to initialize atlas_heard schema")?;
         Ok(Self {
             conn: Mutex::new(conn),
-            max_entries: max_entries.clamp(16, 65_536),
-            default_ttl_secs: default_ttl_secs.clamp(60, 365 * 86_400),
+            max_entries: max_entries.clamp(MIN_HEARD_ENTRIES, MAX_HEARD_ENTRIES),
+            default_ttl_secs: default_ttl_secs.clamp(MIN_HEARD_TTL_SECS, MAX_HEARD_TTL_SECS),
             version: AtomicU64::new(1),
             notify: Arc::new(Notify::new()),
         })
@@ -223,19 +247,58 @@ impl HeardStore {
     /// Records or updates a heard-station observation, preserving existing non-`None`
     /// radio/position metadata when the incoming observation omits them.
     pub fn record(&self, mut obs: HeardObservation) -> anyhow::Result<()> {
-        let callsign_clean = obs.callsign.trim().to_ascii_uppercase();
-        if callsign_clean.is_empty() || obs.cla_name.trim().is_empty() {
+        let callsign_clean = sanitize_bounded_str(&obs.callsign, 32).to_ascii_uppercase();
+        let cla_name_clean = sanitize_bounded_str(&obs.cla_name, 64);
+        if callsign_clean.is_empty() || cla_name_clean.is_empty() {
             return Ok(());
         }
         obs.callsign = callsign_clean.clone();
+        obs.cla_name = cla_name_clean;
+        obs.cla_type = sanitize_bounded_str(&obs.cla_type, 32);
+        obs.node_id = obs
+            .node_id
+            .take()
+            .map(|s| sanitize_bounded_str(&s, 256))
+            .filter(|s| !s.is_empty());
+        obs.grid = obs
+            .grid
+            .take()
+            .map(|s| sanitize_bounded_str(&s, 16))
+            .filter(|s| !s.is_empty());
+        obs.mode = obs
+            .mode
+            .take()
+            .map(|s| sanitize_bounded_str(&s, 64))
+            .filter(|s| !s.is_empty());
+        obs.snr_db = obs.snr_db.filter(|v| v.is_finite());
+        obs.alt_m = obs.alt_m.filter(|v| v.is_finite());
+        obs.lat = obs
+            .lat
+            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
+        obs.lon = obs
+            .lon
+            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+        obs.beacon_meta = obs
+            .beacon_meta
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let kc = sanitize_bounded_str(&k, MAX_META_KEY_LEN);
+                let vc = sanitize_bounded_str(&v, MAX_META_VAL_LEN);
+                (!kc.is_empty()).then_some((kc, vc))
+            })
+            .take(MAX_BEACON_META_KEYS)
+            .collect();
+
+        let wall_now = now_unix_ms();
         let now = if obs.last_seen_ms > 0 {
             obs.last_seen_ms
+                .min(wall_now.saturating_add(MAX_CLOCK_SKEW_MS))
         } else {
-            now_unix_ms()
+            wall_now
         };
         obs.last_seen_ms = now;
-        if obs.first_seen_ms <= 0 {
-            obs.first_seen_ms = now;
+        if obs.first_seen_ms <= 0 || obs.first_seen_ms > obs.last_seen_ms {
+            obs.first_seen_ms = obs.last_seen_ms;
         }
 
         let mut guard = self
@@ -246,7 +309,9 @@ impl HeardStore {
 
         struct ExistingHeardRow {
             node_id: Option<String>,
+            source: HeardSource,
             first_seen_ms: i64,
+            last_seen_ms: i64,
             heard_count: u64,
             verified: bool,
             snr_db: Option<f32>,
@@ -262,43 +327,62 @@ impl HeardStore {
 
         let existing: Option<ExistingHeardRow> = tx
             .query_row(
-                "SELECT node_id, first_seen_ms, heard_count, verified, snr_db, freq_hz, bw_hz,
-                        grid, lat, lon, alt_m, mode, beacon_meta
+                "SELECT node_id, source, first_seen_ms, last_seen_ms, heard_count, verified,
+                        snr_db, freq_hz, bw_hz, grid, lat, lon, alt_m, mode, beacon_meta
                  FROM atlas_heard WHERE cla_name = ?1 AND callsign_upper = ?2",
                 params![obs.cla_name, callsign_clean],
                 |row| {
-                    let freq_i64: Option<i64> = row.get(5)?;
-                    let bw_i64: Option<i64> = row.get(6)?;
-                    let snr_f64: Option<f64> = row.get(4)?;
-                    let alt_f64: Option<f64> = row.get(10)?;
-                    let count_i64: i64 = row.get(2)?;
-                    let ver_i64: i64 = row.get(3)?;
+                    let source_i64: i64 = row.get(1)?;
+                    let freq_i64: Option<i64> = row.get(7)?;
+                    let bw_i64: Option<i64> = row.get(8)?;
+                    let snr_f64: Option<f64> = row.get(6)?;
+                    let alt_f64: Option<f64> = row.get(12)?;
+                    let count_i64: i64 = row.get(4)?;
+                    let ver_i64: i64 = row.get(5)?;
                     Ok(ExistingHeardRow {
                         node_id: row.get(0)?,
-                        first_seen_ms: row.get(1)?,
+                        source: HeardSource::from_code(u8::try_from(source_i64).unwrap_or(1)),
+                        first_seen_ms: row.get(2)?,
+                        last_seen_ms: row.get(3)?,
                         heard_count: u64::try_from(count_i64.max(1)).unwrap_or(1),
                         verified: ver_i64 != 0,
                         snr_db: snr_f64.map(|v| v as f32),
                         freq_hz: freq_i64.and_then(|v| u64::try_from(v).ok()),
                         bw_hz: bw_i64.and_then(|v| u32::try_from(v).ok()),
-                        grid: row.get(7)?,
-                        lat: row.get(8)?,
-                        lon: row.get(9)?,
+                        grid: row.get(9)?,
+                        lat: row.get(10)?,
+                        lon: row.get(11)?,
                         alt_m: alt_f64.map(|v| v as f32),
-                        mode: row.get(11)?,
-                        beacon_meta_json: row.get(12)?,
+                        mode: row.get(13)?,
+                        beacon_meta_json: row.get(14)?,
                     })
                 },
             )
             .optional()?;
 
+        let is_insert = existing.is_none();
         if let Some(prev) = existing {
-            obs.first_seen_ms = prev.first_seen_ms.min(obs.first_seen_ms);
+            obs.last_seen_ms = prev.last_seen_ms.max(obs.last_seen_ms);
+            obs.first_seen_ms = prev
+                .first_seen_ms
+                .min(obs.first_seen_ms)
+                .min(obs.last_seen_ms);
             obs.heard_count = prev.heard_count.saturating_add(1);
-            obs.verified = obs.verified || prev.verified;
-            if obs.node_id.is_none() {
+            // Protect verified identity/source from being overwritten by unverified passive RF frames.
+            if prev.verified && !obs.verified {
+                obs.node_id = prev.node_id.or(obs.node_id);
+                if matches!(prev.source, HeardSource::Session | HeardSource::Connected)
+                    && matches!(
+                        obs.source,
+                        HeardSource::PassiveRf | HeardSource::Beacon | HeardSource::RadiantBeacon
+                    )
+                {
+                    obs.source = prev.source;
+                }
+            } else if obs.node_id.is_none() {
                 obs.node_id = prev.node_id;
             }
+            obs.verified = obs.verified || prev.verified;
             if obs.snr_db.is_none() {
                 obs.snr_db = prev.snr_db;
             }
@@ -327,7 +411,9 @@ impl HeardStore {
                 serde_json::from_str::<BTreeMap<String, String>>(&prev.beacon_meta_json)
             {
                 for (k, v) in obs.beacon_meta {
-                    prev_meta.insert(k, v);
+                    if prev_meta.contains_key(&k) || prev_meta.len() < MAX_BEACON_META_KEYS {
+                        prev_meta.insert(k, v);
+                    }
                 }
                 obs.beacon_meta = prev_meta;
             }
@@ -386,14 +472,16 @@ impl HeardStore {
             ],
         )?;
 
-        let cap = i64::try_from(self.max_entries).unwrap_or(1024);
-        tx.execute(
-            "DELETE FROM atlas_heard
-             WHERE rowid NOT IN (
-                 SELECT rowid FROM atlas_heard ORDER BY last_seen_ms DESC LIMIT ?1
-             )",
-            params![cap],
-        )?;
+        if is_insert {
+            let cap = i64::try_from(self.max_entries).unwrap_or(1024);
+            tx.execute(
+                "DELETE FROM atlas_heard
+                 WHERE rowid IN (
+                     SELECT rowid FROM atlas_heard ORDER BY last_seen_ms DESC LIMIT -1 OFFSET ?1
+                 )",
+                params![cap],
+            )?;
+        }
 
         tx.commit()?;
         self.version.fetch_add(1, Ordering::Release);
@@ -599,5 +687,43 @@ mod tests {
         assert!(store.remove("merc", "fresh1").unwrap());
         assert!(!store.remove("merc", "fresh1").unwrap());
         assert!(store.list(None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_verified_protection_beacon_meta_cap_and_timestamp_merge() {
+        let store = HeardStore::open_in_memory(32, 3600).unwrap();
+        let base = now_unix_ms();
+
+        let mut verified =
+            HeardObservation::new("K6ORJ", "merc", "mercury-arq", HeardSource::Session);
+        verified.verified = true;
+        verified.node_id = Some("dtn://k6orj/".to_string());
+        verified.last_seen_ms = base - 10_000;
+        store.record(verified).unwrap();
+
+        // Unverified passive RF with older timestamp and spoofed node_id must not downgrade/poison.
+        let mut spoof =
+            HeardObservation::new("K6ORJ", "merc", "mercury-arq", HeardSource::PassiveRf);
+        spoof.verified = false;
+        spoof.node_id = Some("dtn://evil/".to_string());
+        spoof.last_seen_ms = base - 50_000;
+        spoof.snr_db = Some(f32::NAN);
+        spoof.lat = Some(999.0);
+        for i in 0..50 {
+            spoof.beacon_meta.insert(format!("k{i}"), format!("v{i}\n"));
+        }
+        store.record(spoof).unwrap();
+
+        let entries = store.list(None, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        let row = &entries[0];
+        assert!(row.verified);
+        assert_eq!(row.source, HeardSource::Session);
+        assert_eq!(row.node_id.as_deref(), Some("dtn://k6orj/"));
+        assert_eq!(row.last_seen_ms, base - 10_000);
+        assert!(row.first_seen_ms <= row.last_seen_ms);
+        assert!(row.snr_db.is_none());
+        assert!(row.lat.is_none());
+        assert!(row.beacon_meta.len() <= MAX_BEACON_META_KEYS);
     }
 }

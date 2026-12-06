@@ -15,11 +15,17 @@ use crate::cla_manager::ClaManager;
 use crate::config::AtlasYamlConfig;
 use crate::config::cla::ScheduleConfig;
 use crate::duration::{format_duration, parse_duration};
-use crate::heard_store::{HeardObservation, HeardSource, HeardStore, now_unix_ms};
+use crate::heard_store::{
+    HeardObservation, HeardSource, HeardStore, MAX_HEARD_ENTRIES, MAX_HEARD_TTL_SECS,
+    MIN_HEARD_ENTRIES, MIN_HEARD_TTL_SECS, now_unix_ms,
+};
 use crate::routing::RouteManager;
 
 /// Maximum wire payload size accepted on `/atlas` requests.
 pub const MAX_ATLAS_REQUEST_BYTES: usize = 512;
+
+/// Maximum wire payload size accepted when decoding CBOR `/atlas` responses.
+pub const MAX_ATLAS_RESPONSE_BYTES: usize = 65_536;
 
 /// Normalized runtime configuration for [`AtlasDirectory`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,8 +71,12 @@ impl AtlasConfig {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_ascii_uppercase()),
-            heard_ttl_secs: yaml.heard_ttl_secs.clamp(60, 365 * 86_400),
-            max_heard_entries: yaml.max_heard_entries.clamp(16, 65_536),
+            heard_ttl_secs: yaml
+                .heard_ttl_secs
+                .clamp(MIN_HEARD_TTL_SECS, MAX_HEARD_TTL_SECS),
+            max_heard_entries: yaml
+                .max_heard_entries
+                .clamp(MIN_HEARD_ENTRIES, MAX_HEARD_ENTRIES),
             max_reply_bytes: yaml.max_reply_bytes.clamp(256, 65_536),
             rate_limit_secs: yaml.rate_limit_secs,
             expose_heard: yaml.expose_heard,
@@ -344,11 +354,35 @@ impl AtlasDirectory {
             HashSet::new()
         };
 
+        let effective_max_age = if apply_exclusions {
+            Some(
+                max_age_secs
+                    .map(|a| a.min(self.config.heard_ttl_secs))
+                    .unwrap_or(self.config.heard_ttl_secs),
+            )
+        } else {
+            max_age_secs
+        };
+
         let heard = if !apply_exclusions || self.config.expose_heard {
             if let Some(store) = self.cla_manager.heard_store().await {
-                store
-                    .list(cla_filter, max_age_secs)
-                    .unwrap_or_default()
+                let cla_owned = cla_filter.map(str::to_string);
+                let list_res = tokio::task::spawn_blocking(move || {
+                    store.list(cla_owned.as_deref(), effective_max_age)
+                })
+                .await;
+                let raw_heard = match list_res {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(e)) => {
+                        tracing::warn!("AtlasDirectory: HeardStore::list failed: {e}");
+                        Vec::new()
+                    }
+                    Err(e) => {
+                        tracing::warn!("AtlasDirectory: HeardStore::list task failed: {e}");
+                        Vec::new()
+                    }
+                };
+                raw_heard
                     .into_iter()
                     .filter(|obs| {
                         !apply_exclusions
@@ -425,15 +459,28 @@ impl AtlasDirectory {
                         .coordinator_status
                         .as_ref()
                         .map(|st| {
-                            if st.active_peer.as_deref() == Some(peer.target.as_str()) {
+                            if st
+                                .active_peer
+                                .as_deref()
+                                .is_some_and(|p| p.eq_ignore_ascii_case(&peer.target))
+                            {
                                 "active".to_string()
                             } else if st.suspended {
                                 "paused".to_string()
                             } else {
-                                format!("{:?}", c.state).to_ascii_lowercase()
+                                c.state.as_str().to_string()
                             }
                         })
-                        .unwrap_or_else(|| format!("{:?}", c.state).to_ascii_lowercase());
+                        .unwrap_or_else(|| {
+                            if c.active_peer
+                                .as_deref()
+                                .is_some_and(|p| p.eq_ignore_ascii_case(&peer.target))
+                            {
+                                "active".to_string()
+                            } else {
+                                c.state.as_str().to_string()
+                            }
+                        });
                     contacts.push(AtlasContact {
                         target: peer.target.clone(),
                         node_id: peer.node_id.clone(),
@@ -470,6 +517,7 @@ impl AtlasDirectory {
             rm.list_routes()
                 .await
                 .into_iter()
+                .filter(|r| cla_filter.is_none_or(|f| r.cla == f))
                 .filter(|r| {
                     !apply_exclusions
                         || (!hidden_clas.contains(&r.cla)
@@ -533,7 +581,10 @@ impl AtlasDirectory {
                 AtlasWireFormat::Text => Ok((AtlasWireFormat::Text, HELP_TEXT.as_bytes().to_vec())),
                 AtlasWireFormat::Cbor => {
                     let snap = self.snapshot(None, None, true).await;
-                    let filtered = filter_snapshot_for_request(snap, &req);
+                    let mut filtered = filter_snapshot_for_request(snap, &req);
+                    filtered.heard.clear();
+                    filtered.contacts.clear();
+                    filtered.routes.clear();
                     let bytes =
                         encode_cbor_response_bounded(&filtered, self.config.max_reply_bytes)?;
                     Ok((AtlasWireFormat::Cbor, bytes))
@@ -542,7 +593,7 @@ impl AtlasDirectory {
         }
 
         let snap = self.snapshot(None, req.max_age_sec, true).await;
-        let filtered = filter_snapshot_for_request(snap, &req);
+        let mut filtered = filter_snapshot_for_request(snap, &req);
 
         match format {
             AtlasWireFormat::Text => {
@@ -550,6 +601,11 @@ impl AtlasDirectory {
                 Ok((AtlasWireFormat::Text, text.into_bytes()))
             }
             AtlasWireFormat::Cbor => {
+                if req.kind == AtlasQueryKind::Summary {
+                    filtered.heard.clear();
+                    filtered.contacts.clear();
+                    filtered.routes.clear();
+                }
                 let bytes = encode_cbor_response_bounded(&filtered, self.config.max_reply_bytes)?;
                 Ok((AtlasWireFormat::Cbor, bytes))
             }
@@ -559,12 +615,32 @@ impl AtlasDirectory {
 
 const HELP_TEXT: &str = "ATLAS v1 cmds: SUMMARY | HEARD [age] | ALIASES | CONTACTS | GROUPS | FIND <q> | ALL [age] | HELP";
 
+fn extract_eid_authority(raw: &str) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    let rest = low.strip_prefix("dtn://")?;
+    let host = rest.split('/').next()?.trim();
+    let host = host.trim_end_matches('*').trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
 fn is_excluded_target(primary: &str, secondary: Option<&str>, exclusions: &[String]) -> bool {
     let p_low = primary.trim().to_ascii_lowercase();
+    let p_auth = extract_eid_authority(&p_low);
     let s_low = secondary.map(|s| s.trim().to_ascii_lowercase());
-    exclusions
-        .iter()
-        .any(|ex| ex == &p_low || s_low.as_deref().is_some_and(|s| s == ex))
+    let s_auth = s_low.as_deref().and_then(extract_eid_authority);
+    exclusions.iter().any(|ex| {
+        let ex_auth = extract_eid_authority(ex);
+        ex == &p_low
+            || s_low.as_deref().is_some_and(|s| s == ex)
+            || p_auth.as_deref().is_some_and(|a| a == ex)
+            || s_auth.as_deref().is_some_and(|a| a == ex)
+            || ex_auth.as_deref().is_some_and(|ea| {
+                ea == p_low
+                    || s_low.as_deref().is_some_and(|s| s == ea)
+                    || p_auth.as_deref().is_some_and(|a| a == ea)
+                    || s_auth.as_deref().is_some_and(|a| a == ea)
+            })
+    })
 }
 
 fn schedule_summary(
@@ -623,10 +699,11 @@ pub fn parse_text_request(input: &str) -> Result<AtlasRequest, String> {
             ..Default::default()
         }),
         "HEARD" => {
-            let max_age_sec = if let Some(arg) = rest.first() {
+            let max_age_sec = if !rest.is_empty() {
+                let dur_str = rest.join(" ");
                 Some(
-                    parse_duration(arg)
-                        .map_err(|e| format!("Invalid duration '{arg}': {e}"))?
+                    parse_duration(&dur_str)
+                        .map_err(|e| format!("Invalid duration '{dur_str}': {e}"))?
                         .as_secs(),
                 )
             } else {
@@ -662,10 +739,11 @@ pub fn parse_text_request(input: &str) -> Result<AtlasRequest, String> {
             })
         }
         "ALL" => {
-            let max_age_sec = if let Some(arg) = rest.first() {
+            let max_age_sec = if !rest.is_empty() {
+                let dur_str = rest.join(" ");
                 Some(
-                    parse_duration(arg)
-                        .map_err(|e| format!("Invalid duration '{arg}': {e}"))?
+                    parse_duration(&dur_str)
+                        .map_err(|e| format!("Invalid duration '{dur_str}': {e}"))?
                         .as_secs(),
                 )
             } else {
@@ -780,6 +858,12 @@ pub fn filter_snapshot_for_request(mut snap: AtlasSnapshot, req: &AtlasRequest) 
                 });
                 snap.aliases = Some(al);
             }
+            if let Some(lim) = limit {
+                snap.heard.truncate(lim);
+                snap.contacts.truncate(lim);
+                snap.groups.truncate(lim);
+                snap.routes.truncate(lim);
+            }
         }
         AtlasQueryKind::All => {
             if let Some(lim) = limit {
@@ -793,6 +877,14 @@ pub fn filter_snapshot_for_request(mut snap: AtlasSnapshot, req: &AtlasRequest) 
     snap
 }
 
+fn sanitize_text_token(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Formats an [`AtlasSnapshot`] as compact HF-friendly UTF-8 text bounded by `max_bytes`.
 #[must_use]
 pub fn format_text_response(
@@ -801,16 +893,24 @@ pub fn format_text_response(
     max_bytes: usize,
 ) -> String {
     let mut lines = Vec::new();
-    let call_part = snap.callsign.as_deref().unwrap_or("-");
+    let call_part = snap
+        .callsign
+        .as_deref()
+        .map(sanitize_text_token)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
     let digi = u8::from(snap.is_digipeater);
     let grid_part = snap
         .grid
         .as_deref()
+        .map(sanitize_text_token)
+        .filter(|s| !s.is_empty())
         .map(|g| format!(" GRID={g}"))
         .unwrap_or_default();
     lines.push(format!(
         "ATLAS v1 {} {} DIGI={digi}{grid_part}",
-        snap.node_eid, call_part
+        sanitize_text_token(&snap.node_eid),
+        call_part
     ));
 
     if kind == AtlasQueryKind::Summary {
@@ -828,17 +928,28 @@ pub fn format_text_response(
             || !al.cla_aliases.is_empty())
     {
         if !al.supported_aliases.is_empty() {
-            lines.push(format!("ALIASES {}", al.supported_aliases.join(",")));
+            let clean: Vec<String> = al
+                .supported_aliases
+                .iter()
+                .map(|s| sanitize_text_token(s))
+                .collect();
+            lines.push(format!("ALIASES {}", clean.join(",")));
         }
         if !al.trapped_aliases.is_empty() {
-            lines.push(format!("TRAPPED {}", al.trapped_aliases.join(",")));
+            let clean: Vec<String> = al
+                .trapped_aliases
+                .iter()
+                .map(|s| sanitize_text_token(s))
+                .collect();
+            lines.push(format!("TRAPPED {}", clean.join(",")));
         }
         for c in &al.cla_aliases {
+            let clean_al: Vec<String> = c.aliases.iter().map(|s| sanitize_text_token(s)).collect();
             lines.push(format!(
                 "CLA {} [{}]: {}",
-                c.cla_name,
-                c.cla_type,
-                c.aliases.join(",")
+                sanitize_text_token(&c.cla_name),
+                sanitize_text_token(&c.cla_type),
+                clean_al.join(",")
             ));
         }
     }
@@ -847,7 +958,7 @@ pub fn format_text_response(
         let grp_str: Vec<String> = snap
             .groups
             .iter()
-            .map(|g| format!("{}({})", g.name, g.member_count))
+            .map(|g| format!("{}({})", sanitize_text_token(&g.name), g.member_count))
             .collect();
         lines.push(format!("GROUPS: {}", grp_str.join(" ")));
     }
@@ -856,18 +967,24 @@ pub fn format_text_response(
         lines.push(format!("HEARD ({}):", snap.heard.len()));
         let now_ms = snap.generated_at_ms;
         for h in &snap.heard {
-            let age_secs = u64::try_from((now_ms - h.last_seen_ms).max(0) / 1000).unwrap_or(0);
+            let age_secs =
+                u64::try_from(now_ms.saturating_sub(h.last_seen_ms).max(0) / 1000).unwrap_or(0);
             let age_str = format_duration(std::time::Duration::from_secs(age_secs));
-            let eid = h.node_id.as_deref().unwrap_or("-");
+            let eid = h
+                .node_id
+                .as_deref()
+                .map(sanitize_text_token)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string());
             let mut extras = Vec::new();
-            if let Some(snr) = h.snr_db {
+            if let Some(snr) = h.snr_db.filter(|v| v.is_finite()) {
                 extras.push(format!("snr={snr:.1}"));
             }
             if let Some(freq) = h.freq_hz {
                 extras.push(format!("freq={freq}"));
             }
             if let Some(ref g) = h.grid {
-                extras.push(format!("grid={g}"));
+                extras.push(format!("grid={}", sanitize_text_token(g)));
             }
             if let Some(bw) = h.bw_hz {
                 extras.push(format!("bw={bw}"));
@@ -875,9 +992,9 @@ pub fn format_text_response(
             extras.push(format!("age={age_str}"));
             lines.push(format!(
                 "{} {} {} {} {}",
-                h.callsign,
+                sanitize_text_token(&h.callsign),
                 eid,
-                h.cla_name,
+                sanitize_text_token(&h.cla_name),
                 h.source.as_str(),
                 extras.join(" ")
             ));
@@ -887,19 +1004,26 @@ pub fn format_text_response(
     if kind != AtlasQueryKind::Summary && !snap.contacts.is_empty() {
         lines.push(format!("CONTACTS ({}):", snap.contacts.len()));
         for c in &snap.contacts {
-            let nid = c.node_id.as_deref().unwrap_or("-");
+            let nid = c
+                .node_id
+                .as_deref()
+                .map(sanitize_text_token)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string());
             let sched = c
                 .schedule_expr
                 .as_deref()
+                .map(sanitize_text_token)
+                .filter(|s| !s.is_empty())
                 .map(|e| format!(" {e}"))
                 .unwrap_or_default();
             lines.push(format!(
                 "{} {} {} {} {}{}",
-                c.target,
+                sanitize_text_token(&c.target),
                 nid,
-                c.cla,
+                sanitize_text_token(&c.cla),
                 c.schedule_kind.as_str(),
-                c.state,
+                sanitize_text_token(&c.state),
                 sched
             ));
         }
@@ -908,8 +1032,18 @@ pub fn format_text_response(
     if !snap.routes.is_empty() {
         lines.push(format!("ROUTES ({}):", snap.routes.len()));
         for r in &snap.routes {
-            let hop = r.next_hop.as_deref().unwrap_or("-");
-            lines.push(format!("{} -> {} ({})", r.pattern, hop, r.action));
+            let hop = r
+                .next_hop
+                .as_deref()
+                .map(sanitize_text_token)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            lines.push(format!(
+                "{} -> {} ({})",
+                sanitize_text_token(&r.pattern),
+                hop,
+                sanitize_text_token(&r.action)
+            ));
         }
     }
 
@@ -986,6 +1120,13 @@ pub fn decode_cbor_request(bytes: &[u8]) -> Result<AtlasRequest, String> {
             continue;
         };
         match key {
+            0 => {
+                let ver =
+                    cbor_as_u64(&v).ok_or_else(|| "Invalid version in CBOR request".to_string())?;
+                if ver != 1 {
+                    return Err(format!("Unsupported Atlas CBOR request version {ver}"));
+                }
+            }
             1 => {
                 let code = cbor_as_u64(&v)
                     .and_then(|n| u8::try_from(n).ok())
@@ -993,15 +1134,26 @@ pub fn decode_cbor_request(bytes: &[u8]) -> Result<AtlasRequest, String> {
                 kind = AtlasQueryKind::from_code(code)
                     .ok_or_else(|| format!("Unsupported query kind {code}"))?;
             }
-            2 => max_age_sec = cbor_as_u64(&v),
-            3 => {
-                if let CborValue::Text(s) = v {
-                    filter = Some(s);
-                }
+            2 => {
+                let age = cbor_as_u64(&v)
+                    .ok_or_else(|| "Invalid max_age_sec in CBOR request".to_string())?;
+                max_age_sec = Some(age);
             }
-            4 => limit = cbor_as_u64(&v).and_then(|n| u16::try_from(n).ok()),
+            3 => match v {
+                CborValue::Text(s) => filter = Some(s),
+                _ => return Err("Invalid filter in CBOR request".to_string()),
+            },
+            4 => {
+                let lim =
+                    cbor_as_u64(&v).ok_or_else(|| "Invalid limit in CBOR request".to_string())?;
+                limit = Some(u16::try_from(lim).unwrap_or(u16::MAX));
+            }
             _ => {}
         }
+    }
+
+    if kind == AtlasQueryKind::Find && filter.as_deref().map(str::trim).is_none_or(str::is_empty) {
+        return Err("FIND requires a non-empty filter".to_string());
     }
 
     Ok(AtlasRequest {
@@ -1034,18 +1186,25 @@ pub fn encode_cbor_response_bounded(
             return Ok(bytes);
         }
     }
-    // Step 2: halve contacts / heard iteratively
+    // Step 2: trim whichever non-empty section is largest so no single section is starved
     while !working.contacts.is_empty() || !working.heard.is_empty() || !working.groups.is_empty() {
-        if working.heard.len() > 1 {
-            let new_len = working.heard.len() / 2;
-            working.heard.truncate(new_len);
-        } else if !working.heard.is_empty() {
-            working.heard.clear();
-        } else if working.contacts.len() > 1 {
-            let new_len = working.contacts.len() / 2;
-            working.contacts.truncate(new_len);
-        } else if !working.contacts.is_empty() {
-            working.contacts.clear();
+        let h_len = working.heard.len();
+        let c_len = working.contacts.len();
+        let g_len = working.groups.len();
+        if h_len >= c_len && h_len >= g_len {
+            if h_len > 1 {
+                working.heard.truncate(h_len / 2);
+            } else {
+                working.heard.clear();
+            }
+        } else if c_len >= g_len {
+            if c_len > 1 {
+                working.contacts.truncate(c_len / 2);
+            } else {
+                working.contacts.clear();
+            }
+        } else if g_len > 1 {
+            working.groups.truncate(g_len / 2);
         } else {
             working.groups.clear();
         }
@@ -1056,7 +1215,21 @@ pub fn encode_cbor_response_bounded(
     }
 
     working.aliases = None;
-    encode_cbor_snapshot(&working)
+    let bytes = encode_cbor_snapshot(&working)?;
+    if bytes.len() <= max_bytes {
+        return Ok(bytes);
+    }
+
+    working.grid = None;
+    let bytes = encode_cbor_snapshot(&working)?;
+    if bytes.len() <= max_bytes {
+        return Ok(bytes);
+    }
+
+    Err(format!(
+        "Atlas CBOR response header ({} bytes) exceeds max_bytes ({max_bytes})",
+        bytes.len()
+    ))
 }
 
 fn encode_cbor_snapshot(snap: &AtlasSnapshot) -> Result<Vec<u8>, String> {
@@ -1227,6 +1400,11 @@ fn encode_cbor_contact(c: &AtlasContact) -> CborValue {
 
 /// Decodes a CBOR [`AtlasSnapshot`] response received over DTN.
 pub fn decode_cbor_response(bytes: &[u8]) -> Result<AtlasSnapshot, String> {
+    if bytes.len() > MAX_ATLAS_RESPONSE_BYTES {
+        return Err(format!(
+            "Atlas CBOR response exceeds maximum size ({MAX_ATLAS_RESPONSE_BYTES} bytes)"
+        ));
+    }
     let val: CborValue =
         ciborium::from_reader(bytes).map_err(|e| format!("Invalid Atlas CBOR response: {e}"))?;
     let map = val
@@ -1365,21 +1543,24 @@ fn decode_cbor_aliases(val: CborValue) -> Option<AtlasAliasSection> {
 fn decode_cbor_heard(val: CborValue) -> Option<HeardObservation> {
     let map = val.into_map().ok()?;
     let mut obs = HeardObservation::new("", "", "", HeardSource::PassiveRf);
+    obs.first_seen_ms = 0;
+    obs.last_seen_ms = 0;
     for (k, v) in map {
         match cbor_as_i64(&k) {
             Some(0) => {
                 if let CborValue::Text(s) = v {
-                    obs.callsign = s;
+                    obs.callsign = sanitize_text_token(&s);
                 }
             }
             Some(1) => {
                 if let CborValue::Text(s) = v {
-                    obs.node_id = Some(s);
+                    let clean = sanitize_text_token(&s);
+                    obs.node_id = (!clean.is_empty()).then_some(clean);
                 }
             }
             Some(2) => {
                 if let CborValue::Text(s) = v {
-                    obs.cla_name = s;
+                    obs.cla_name = sanitize_text_token(&s);
                 }
             }
             Some(3) => {
@@ -1398,25 +1579,31 @@ fn decode_cbor_heard(val: CborValue) -> Option<HeardObservation> {
                     obs.first_seen_ms = ts;
                 }
             }
-            Some(6) => obs.snr_db = cbor_as_f64(&v).map(|f| f as f32),
+            Some(6) => obs.snr_db = cbor_as_f64(&v).map(|f| f as f32).filter(|f| f.is_finite()),
             Some(7) => obs.freq_hz = cbor_as_u64(&v),
             Some(8) => obs.bw_hz = cbor_as_u64(&v).and_then(|n| u32::try_from(n).ok()),
             Some(9) => {
                 if let CborValue::Text(s) = v {
-                    obs.grid = Some(s);
+                    let clean = sanitize_text_token(&s);
+                    obs.grid = (!clean.is_empty()).then_some(clean);
                 }
             }
-            Some(10) => obs.lat = cbor_as_f64(&v),
-            Some(11) => obs.lon = cbor_as_f64(&v),
-            Some(12) => obs.alt_m = cbor_as_f64(&v).map(|f| f as f32),
+            Some(10) => {
+                obs.lat = cbor_as_f64(&v).filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
+            }
+            Some(11) => {
+                obs.lon = cbor_as_f64(&v).filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+            }
+            Some(12) => obs.alt_m = cbor_as_f64(&v).map(|f| f as f32).filter(|f| f.is_finite()),
             Some(13) => {
                 if let CborValue::Text(s) = v {
-                    obs.mode = Some(s);
+                    let clean = sanitize_text_token(&s);
+                    obs.mode = (!clean.is_empty()).then_some(clean);
                 }
             }
             Some(14) => {
                 if let CborValue::Text(s) = v {
-                    obs.cla_type = s;
+                    obs.cla_type = sanitize_text_token(&s);
                 }
             }
             Some(15) => {
@@ -1778,5 +1965,61 @@ mod tests {
         assert!(cbor_bytes.len() <= 256);
         let decoded = decode_cbor_response(&cbor_bytes).unwrap();
         assert!(decoded.truncated);
+    }
+
+    #[test]
+    fn test_decode_cbor_response_rejects_oversized_and_find_validation() {
+        let oversized = vec![0xa1u8; MAX_ATLAS_RESPONSE_BYTES + 1];
+        assert!(decode_cbor_response(&oversized).is_err());
+
+        // CBOR Find with empty filter must fail.
+        let bad_find = encode_cbor_request(&AtlasRequest {
+            kind: AtlasQueryKind::Find,
+            filter: Some("   ".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(decode_cbor_request(&bad_find).is_err());
+
+        // Unsupported version must fail.
+        let bad_ver = ciborium::Value::Map(vec![(cbor_int(0), cbor_int(2))]);
+        let mut buf = Vec::new();
+        ciborium::into_writer(&bad_ver, &mut buf).unwrap();
+        assert!(decode_cbor_request(&buf).is_err());
+    }
+
+    #[test]
+    fn test_exclusion_eid_callsign_cross_match_and_text_sanitization() {
+        assert!(is_excluded_target(
+            "dtn://va3nb/**",
+            Some("dtn://va3nb/"),
+            &["va3nb".to_string()]
+        ));
+        assert!(is_excluded_target(
+            "SECRET1",
+            None,
+            &["dtn://secret1/".to_string()]
+        ));
+
+        let mut obs =
+            HeardObservation::new("K6ORJ\nFAKE", "merc", "mercury-arq", HeardSource::Beacon);
+        obs.last_seen_ms = i64::MIN;
+        let snap = AtlasSnapshot {
+            version: 1,
+            node_eid: "dtn://stata/".to_string(),
+            callsign: Some("STATA".to_string()),
+            generated_at_ms: 1_700_000_000_000,
+            is_digipeater: false,
+            grid: None,
+            aliases: None,
+            heard: vec![obs],
+            contacts: Vec::new(),
+            groups: Vec::new(),
+            routes: Vec::new(),
+            truncated: false,
+        };
+        let txt = format_text_response(&snap, AtlasQueryKind::Heard, 2048);
+        assert!(!txt.contains("K6ORJ\nFAKE"));
+        assert!(txt.contains("K6ORJ FAKE"));
     }
 }
