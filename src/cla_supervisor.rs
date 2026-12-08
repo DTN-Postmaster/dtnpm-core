@@ -898,7 +898,7 @@ mod tests {
             }),
             policy: None,
             schedule: Some(ScheduleConfig::Recurring {
-                cron: "0 */15 * * * *".to_string(),
+                cron: "*/15 * * * *".to_string(),
                 duration: Duration::from_secs(60),
             }),
             aliases: vec!["40m".to_string()],

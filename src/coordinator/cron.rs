@@ -1,7 +1,7 @@
-// Cron expression with optional seconds field.
+// Cron expression parser and evaluator (5-field minute granularity).
 //
-// Accepts 5 fields (minute hour dom month dow) or 6 fields
-// (second minute hour dom month dow), plus @ shortcuts.
+// Accepts 5 fields (minute hour dom month dow), plus @ shortcuts.
+// 6-field sub-minute expressions are explicitly rejected.
 //
 // Each field is a bitset of matching values, giving O(1) match checks.
 //
@@ -15,8 +15,6 @@
 // - Shortcuts: @yearly, @annually, @monthly, @weekly, @daily, @midnight, @hourly
 #[derive(Debug, Clone, Eq)]
 pub struct CronExpr {
-    // Matching seconds (bits 0–59)
-    pub second: u64,
     // Matching minutes (bits 0–59)
     pub minute: u64,
     // Matching hours (bits 0–23)
@@ -33,8 +31,7 @@ pub struct CronExpr {
 
 impl PartialEq for CronExpr {
     fn eq(&self, other: &Self) -> bool {
-        self.second == other.second
-            && self.minute == other.minute
+        self.minute == other.minute
             && self.hour == other.hour
             && self.dom == other.dom
             && self.month == other.month
@@ -66,10 +63,9 @@ impl CronExpr {
     //
     // Accepts:
     // - 5 fields: `minute hour dom month dow`
-    // - 6 fields: `second minute hour dom month dow`
-    // - Shortcuts: `@yearly`, `@monthly`, `@weekly`, `@daily`, `@hourly`
+    // - Shortcuts: `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`
     //
-    // Returns a human-readable error message on failure.
+    // Rejects 6-field sub-minute expressions. Returns a human-readable error message on failure.
     pub fn parse(s: &str) -> Result<Self, String> {
         let trimmed = s.trim();
 
@@ -82,8 +78,11 @@ impl CronExpr {
 
         match fields.len() {
             5 => Self::parse_5(fields, s),
-            6 => Self::parse_6(fields, s),
-            n => Err(format!("expected 5 or 6 fields (or @shortcut), got {n}")),
+            6 => Err(
+                "6-field cron expressions (sub-minute seconds) are not supported; expected 5 fields (minute hour dom month dow) or @shortcut"
+                    .to_string(),
+            ),
+            n => Err(format!("expected 5 fields (or @shortcut), got {n}")),
         }
     }
 
@@ -95,26 +94,6 @@ impl CronExpr {
         let dow = parse_dow(fields[4])?;
 
         Ok(Self {
-            second: 1, // bit 0 only — fires at :00
-            minute,
-            hour,
-            dom,
-            month,
-            dow,
-            source: source.to_string(),
-        })
-    }
-
-    fn parse_6(fields: Vec<&str>, source: &str) -> Result<Self, String> {
-        let second = parse_field(fields[0], 0, 59, "second", &[])?;
-        let minute = parse_field(fields[1], 0, 59, "minute", &[])?;
-        let hour = parse_field(fields[2], 0, 23, "hour", &[])? as u32;
-        let dom = parse_field(fields[3], 1, 31, "dom", &[])? as u32;
-        let month = parse_field(fields[4], 1, 12, "month", &MONTH_NAMES)? as u16;
-        let dow = parse_dow(fields[5])?;
-
-        Ok(Self {
-            second,
             minute,
             hour,
             dom,
@@ -127,7 +106,6 @@ impl CronExpr {
     fn parse_shortcut(shortcut: &str, source: &str) -> Result<Self, String> {
         let expr = match shortcut.to_ascii_lowercase().as_str() {
             "yearly" | "annually" => Self {
-                second: 1,
                 minute: 1,
                 hour: 1,
                 dom: 1 << 1,
@@ -136,7 +114,6 @@ impl CronExpr {
                 source: source.to_string(),
             },
             "monthly" => Self {
-                second: 1,
                 minute: 1,
                 hour: 1,
                 dom: 1 << 1,
@@ -145,7 +122,6 @@ impl CronExpr {
                 source: source.to_string(),
             },
             "weekly" => Self {
-                second: 1,
                 minute: 1,
                 hour: 1,
                 dom: ALL_DOM,
@@ -154,7 +130,6 @@ impl CronExpr {
                 source: source.to_string(),
             },
             "daily" | "midnight" => Self {
-                second: 1,
                 minute: 1,
                 hour: 1,
                 dom: ALL_DOM,
@@ -163,7 +138,6 @@ impl CronExpr {
                 source: source.to_string(),
             },
             "hourly" => Self {
-                second: 1,
                 minute: 1,
                 hour: ALL_HOURS,
                 dom: ALL_DOM,
@@ -176,19 +150,16 @@ impl CronExpr {
         Ok(expr)
     }
 
-    // Whether this expression has second-level granularity.
-    fn has_seconds(&self) -> bool {
-        self.second != 1 // anything other than "only second 0"
-    }
-
     // Find the next datetime at or after `after` that matches this expression.
     //
     // Returns `None` if no match is found within ~4 years (to prevent
     // infinite loops on impossible expressions like dom=31 + month=Feb).
     pub fn next_after(&self, after: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
-        let mut dt = after.replace_nanosecond(0).ok()?;
-        if !self.has_seconds() {
-            dt = dt.replace_second(0).ok()?;
+        let had_subsec = after.nanosecond() > 0;
+        let had_sec = after.second() > 0;
+        let mut dt = after.replace_nanosecond(0).ok()?.replace_second(0).ok()?;
+        if had_sec || had_subsec {
+            dt = advance_minute(dt)?;
         }
 
         let limit = after + time::Duration::days(366 * 4);
@@ -214,10 +185,6 @@ impl CronExpr {
                 dt = advance_minute(dt)?;
                 continue;
             }
-            if (self.second & (1u64 << dt.second() as u32)) == 0 {
-                dt += time::Duration::seconds(1);
-                continue;
-            }
             return Some(dt);
         }
 
@@ -228,10 +195,7 @@ impl CronExpr {
     //
     // Returns `None` if no match is found within ~4 years back.
     pub fn prev_before(&self, before: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
-        let mut dt = before.replace_nanosecond(0).ok()?;
-        if !self.has_seconds() {
-            dt = dt.replace_second(0).ok()?;
-        }
+        let mut dt = before.replace_nanosecond(0).ok()?.replace_second(0).ok()?;
 
         let limit = before - time::Duration::days(366 * 4);
 
@@ -256,10 +220,6 @@ impl CronExpr {
                 dt = retreat_minute(dt)?;
                 continue;
             }
-            if (self.second & (1u64 << dt.second() as u32)) == 0 {
-                dt -= time::Duration::seconds(1);
-                continue;
-            }
             return Some(dt);
         }
 
@@ -273,13 +233,9 @@ impl CronExpr {
         after: time::OffsetDateTime,
         count: usize,
     ) -> Vec<time::OffsetDateTime> {
-        let step = if self.has_seconds() {
-            time::Duration::seconds(1)
-        } else {
-            time::Duration::minutes(1)
-        };
+        let step = time::Duration::minutes(1);
         let mut out = Vec::with_capacity(count);
-        let mut cursor = after + step;
+        let mut cursor = after + time::Duration::nanoseconds(1);
         for _ in 0..count {
             if let Some(next) = self.next_after(cursor) {
                 out.push(next);
@@ -433,18 +389,18 @@ fn advance_month(dt: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
 }
 
 fn retreat_minute(dt: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
-    let dt = dt.replace_second(59).ok()?;
+    let dt = dt.replace_second(0).ok()?;
     Some(dt - time::Duration::minutes(1))
 }
 
 fn retreat_hour(dt: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
-    let dt = dt.replace_second(59).ok()?.replace_minute(59).ok()?;
+    let dt = dt.replace_second(0).ok()?.replace_minute(59).ok()?;
     Some(dt - time::Duration::hours(1))
 }
 
 fn retreat_day(dt: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
     let dt = dt
-        .replace_second(59)
+        .replace_second(0)
         .ok()?
         .replace_minute(59)
         .ok()?
@@ -471,7 +427,7 @@ fn retreat_month(dt: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
         .ok()?
         .replace_minute(59)
         .ok()?
-        .replace_second(59)
+        .replace_second(0)
         .ok()
 }
 
@@ -498,14 +454,13 @@ mod test {
 
     impl CronExpr {
         fn matches(&self, dt: &time::OffsetDateTime) -> bool {
-            let sec = dt.second() as u32;
             let min = dt.minute() as u32;
             let hr = dt.hour() as u32;
             let d = dt.day() as u32;
             let m = dt.month() as u16;
             let wd = dt.weekday().number_days_from_sunday();
 
-            (self.second & (1u64 << sec)) != 0
+            dt.second() == 0
                 && (self.minute & (1u64 << min)) != 0
                 && (self.hour & (1 << hr)) != 0
                 && (self.dom & (1 << d)) != 0
@@ -527,7 +482,6 @@ mod test {
     #[test]
     fn every_minute() {
         let c = parse_ok("* * * * *");
-        assert_eq!(c.second, 1); // 5-field: second defaults to 0 only
         assert_eq!(c.minute, (1u64 << 60) - 1);
         assert_eq!(c.hour, ALL_HOURS);
         assert_eq!(c.dow, ALL_DOW);
@@ -569,24 +523,13 @@ mod test {
         assert_eq!(c.minute, (1u64 << 0) | (1u64 << 30));
     }
 
-    // ── 6-field parsing (with seconds) ──────────────────────────────
+    // ── 6-field rejection (sub-minute seconds forbidden) ────────────
 
     #[test]
-    fn six_field_with_seconds() {
-        let c = parse_ok("30 0 8 * * *");
-        assert_eq!(c.second, 1u64 << 30);
-        assert_eq!(c.minute, 1); // bit 0
-        assert_eq!(c.hour, 1 << 8);
-    }
-
-    #[test]
-    fn six_field_every_10_seconds() {
-        let c = parse_ok("*/10 * * * * *");
-        assert_eq!(
-            c.second,
-            (1u64 << 0) | (1u64 << 10) | (1u64 << 20) | (1u64 << 30) | (1u64 << 40) | (1u64 << 50)
-        );
-        assert_eq!(c.minute, (1u64 << 60) - 1);
+    fn six_field_cron_is_rejected() {
+        parse_err("30 0 8 * * *");
+        parse_err("*/10 * * * * *");
+        parse_err("0 * * * * *");
     }
 
     // ── Named days of week ──────────────────────────────────────────
@@ -647,7 +590,6 @@ mod test {
     #[test]
     fn shortcut_daily() {
         let c = parse_ok("@daily");
-        assert_eq!(c.second, 1);
         assert_eq!(c.minute, 1);
         assert_eq!(c.hour, 1);
         assert_eq!(c.dom, ALL_DOM);
@@ -743,14 +685,6 @@ mod test {
     }
 
     #[test]
-    fn matches_with_seconds() {
-        let c = parse_ok("30 0 8 * * *");
-        assert!(c.matches(&datetime!(2026-03-27 08:00:30 UTC)));
-        assert!(!c.matches(&datetime!(2026-03-27 08:00:00 UTC)));
-        assert!(!c.matches(&datetime!(2026-03-27 08:00:31 UTC)));
-    }
-
-    #[test]
     fn matches_weekday() {
         let c = parse_ok("0 9 * * MON-FRI");
         // 2026-03-27 is Friday
@@ -798,10 +732,46 @@ mod test {
     }
 
     #[test]
-    fn next_after_with_seconds() {
-        let c = parse_ok("*/30 * * * * *"); // every 30 seconds
-        let dt = datetime!(2026-03-27 08:00:01 UTC);
-        assert_eq!(c.next_after(dt), Some(datetime!(2026-03-27 08:00:30 UTC)));
+    fn next_after_mid_minute_advances_to_next_match() {
+        let c = parse_ok("*/43 * * * *");
+        assert_eq!(
+            c.next_after(datetime!(2026-12-08 06:43:00 UTC)),
+            Some(datetime!(2026-12-08 06:43:00 UTC))
+        );
+        assert_eq!(
+            c.next_after(datetime!(2026-12-08 06:43:01 UTC)),
+            Some(datetime!(2026-12-08 07:00:00 UTC))
+        );
+        assert_eq!(
+            c.next_after(datetime!(2026-12-08 06:43:00.5 UTC)),
+            Some(datetime!(2026-12-08 07:00:00 UTC))
+        );
+    }
+
+    #[test]
+    fn upcoming_windows_mid_minute_does_not_skip_next_match() {
+        let c = parse_ok("0 * * * *");
+        assert_eq!(
+            c.upcoming_windows(datetime!(2026-12-08 06:59:30 UTC), 2),
+            vec![
+                datetime!(2026-12-08 07:00:00 UTC),
+                datetime!(2026-12-08 08:00:00 UTC),
+            ]
+        );
+        assert_eq!(
+            c.upcoming_windows(datetime!(2026-12-08 07:00:00 UTC), 2),
+            vec![
+                datetime!(2026-12-08 08:00:00 UTC),
+                datetime!(2026-12-08 09:00:00 UTC),
+            ]
+        );
+        assert_eq!(
+            c.upcoming_windows(datetime!(2026-12-08 06:59:59.999_999_999 UTC), 2),
+            vec![
+                datetime!(2026-12-08 07:00:00 UTC),
+                datetime!(2026-12-08 08:00:00 UTC),
+            ]
+        );
     }
 
     // ── prev_before ─────────────────────────────────────────────────
@@ -833,13 +803,6 @@ mod test {
         // Sunday 2026-03-29 → previous is Friday 2026-03-27
         let dt = datetime!(2026-03-29 12:00:00 UTC);
         assert_eq!(c.prev_before(dt), Some(datetime!(2026-03-27 17:00:00 UTC)));
-    }
-
-    #[test]
-    fn prev_before_with_seconds() {
-        let c = parse_ok("*/30 * * * * *"); // every 30 seconds
-        let dt = datetime!(2026-03-27 08:00:29 UTC);
-        assert_eq!(c.prev_before(dt), Some(datetime!(2026-03-27 08:00:00 UTC)));
     }
 
     // ── Display ─────────────────────────────────────────────────────

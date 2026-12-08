@@ -621,10 +621,11 @@ impl ClaManager {
             )
         };
 
+        let factory_opt = self.engine_factory.read().await.clone();
         if was_disabled_unregistered
             && handle.is_none()
             && let Some(cfg) = cfg_opt
-            && let Some(ref factory) = *self.engine_factory.read().await
+            && let Some(factory) = factory_opt
         {
             let root_cs = self.root_callsign.read().await.clone();
             match factory.build_and_register(&cfg, root_cs.as_deref()).await {
@@ -636,16 +637,18 @@ impl ClaManager {
                     } else {
                         ClaOperationalState::IdleManual
                     };
-                    let mut guard = self.managed_clas.write().await;
-                    if let Some(entry) = guard.get_mut(name) {
-                        entry.runtime_handle = Some(built.runtime_handle);
-                        entry.coordinator_cmd = built.coordinator_cmd;
-                        entry.coordinator_status = built.coordinator_status;
-                        entry.modem_supervisor = built.modem_supervisor;
-                        entry.cat_rx = built.cat_rx;
-                        entry.cancel_tx = built.cancel_tx;
-                        entry.error_detail = built.initial_error;
-                        entry.state = final_state;
+                    {
+                        let mut guard = self.managed_clas.write().await;
+                        if let Some(entry) = guard.get_mut(name) {
+                            entry.runtime_handle = Some(built.runtime_handle);
+                            entry.coordinator_cmd = built.coordinator_cmd;
+                            entry.coordinator_status = built.coordinator_status;
+                            entry.modem_supervisor = built.modem_supervisor;
+                            entry.cat_rx = built.cat_rx;
+                            entry.cancel_tx = built.cancel_tx;
+                            entry.error_detail = built.initial_error;
+                            entry.state = final_state;
+                        }
                     }
                     self.persist_if_configured().await?;
                     return Ok(final_state);
@@ -893,9 +896,12 @@ impl ClaManager {
         }
 
         let mut entry = ManagedClaEntry::from_config(cfg.clone());
-        if cfg.enabled
-            && let Some(ref factory) = *self.engine_factory.read().await
-        {
+        let factory_opt = if cfg.enabled {
+            self.engine_factory.read().await.clone()
+        } else {
+            None
+        };
+        if let Some(factory) = factory_opt {
             let root_cs = self.root_callsign.read().await.clone();
             match factory.build_and_register(&cfg, root_cs.as_deref()).await {
                 Ok(built) => {
@@ -975,9 +981,10 @@ impl ClaManager {
         })
     }
 
-    /// Registers a TCPCLv4 instance with a remote peer socket address.
+    /// Registers a TCPCLv4 instance with a remote peer socket address, replacing any stale entry for `addr`.
     pub async fn register_tcp_peer(&self, cla: Arc<hardy_tcpclv4::Tcpclv4>, addr: SocketAddr) {
         let mut guard = self.tcp_peers.write().await;
+        guard.retain(|(_, existing_addr)| *existing_addr != addr);
         guard.push((cla, addr));
 
         let key = addr.to_string();
@@ -989,7 +996,32 @@ impl ClaManager {
         });
     }
 
-    /// Registers a [`ContactExecutionEndpoint`] (such as Mercury Connected ARQ) for a peer callsign.
+    /// Removes all `tcp_peers` entries associated with a shutting-down TCPCLv4 CLA instance,
+    /// along with their tracked peer statuses.
+    pub async fn unregister_tcp_cla(&self, cla: &Arc<hardy_tcpclv4::Tcpclv4>) {
+        let removed_keys: Vec<String> = {
+            let mut guard = self.tcp_peers.write().await;
+            let mut removed = Vec::new();
+            guard.retain(|(existing_cla, addr)| {
+                if Arc::ptr_eq(existing_cla, cla) {
+                    removed.push(addr.to_string());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        if !removed_keys.is_empty() {
+            let mut st = self.statuses.write().await;
+            for key in removed_keys {
+                st.remove(&key);
+            }
+        }
+    }
+
+    /// Registers a [`ContactExecutionEndpoint`] (such as Mercury Connected ARQ) for a peer callsign,
+    /// replacing any stale entry for the same callsign.
     pub async fn register_contact_peer(
         &self,
         callsign: String,
@@ -998,6 +1030,7 @@ impl ClaManager {
     ) {
         let normalized = callsign.trim().to_uppercase();
         let mut guard = self.contact_peers.write().await;
+        guard.retain(|p| p.callsign != normalized);
         guard.push(RegisteredContactPeer {
             callsign: normalized.clone(),
             node_id,
@@ -1011,6 +1044,30 @@ impl ClaManager {
                 status: PeerConnectionStatus::Disconnected,
                 last_attempt_at: None,
             });
+    }
+
+    /// Removes all `contact_peers` entries associated with a shutting-down [`ContactExecutionEndpoint`],
+    /// along with their tracked peer statuses.
+    pub async fn unregister_contact_endpoint(&self, endpoint: &Arc<dyn ContactExecutionEndpoint>) {
+        let removed_keys: Vec<String> = {
+            let mut guard = self.contact_peers.write().await;
+            let mut removed = Vec::new();
+            guard.retain(|p| {
+                if std::ptr::addr_eq(Arc::as_ptr(&p.endpoint), Arc::as_ptr(endpoint)) {
+                    removed.push(p.callsign.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        if !removed_keys.is_empty() {
+            let mut st = self.statuses.write().await;
+            for key in removed_keys {
+                st.remove(&key);
+            }
+        }
     }
 
     /// Updates the connection status for a peer identified by key string.
@@ -1277,6 +1334,29 @@ mod tests {
     use super::*;
     use hardy_bpa::async_trait;
 
+    struct DummyCla;
+    #[hardy_async::async_trait]
+    impl hardy_bpa::cla::Cla for DummyCla {
+        async fn on_register(
+            &self,
+            _sink: Box<dyn hardy_bpa::cla::Sink>,
+            _node_ids: &[NodeId],
+            _max_bundle_size: Option<std::num::NonZeroU64>,
+        ) {
+        }
+        async fn on_unregister(&self) {}
+        async fn forward(
+            &self,
+            _lane: Option<u32>,
+            _cla_addr: &hardy_bpa::cla::ClaAddress,
+            _bundle_id: &hardy_bpv7::bundle::Id,
+            _data_len: u64,
+            _data: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::cla::Segment>,
+        ) -> hardy_bpa::cla::Result<hardy_bpa::cla::ForwardBundleResult> {
+            Ok(hardy_bpa::cla::ForwardBundleResult::NoNeighbour)
+        }
+    }
+
     struct MockEndpoint {
         succeed: bool,
     }
@@ -1352,28 +1432,6 @@ mod tests {
     async fn test_hot_lifecycle_upsert_disable_resume_delete() {
         use crate::cla_supervisor::ClaBuiltRuntime;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        struct DummyCla;
-        #[hardy_async::async_trait]
-        impl hardy_bpa::cla::Cla for DummyCla {
-            async fn on_register(
-                &self,
-                _sink: Box<dyn hardy_bpa::cla::Sink>,
-                _node_ids: &[NodeId],
-                _max_bundle_size: Option<std::num::NonZeroU64>,
-            ) {
-            }
-            async fn on_unregister(&self) {}
-            async fn forward(
-                &self,
-                _lane: Option<u32>,
-                _cla_addr: &hardy_bpa::cla::ClaAddress,
-                _bundle_id: &hardy_bpv7::bundle::Id,
-                _data_len: u64,
-                _data: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::cla::Segment>,
-            ) -> hardy_bpa::cla::Result<hardy_bpa::cla::ForwardBundleResult> {
-                Ok(hardy_bpa::cla::ForwardBundleResult::NoNeighbour)
-            }
-        }
         struct MockHandle {
             unregistered: Arc<AtomicUsize>,
         }
@@ -1516,5 +1574,186 @@ mod tests {
                 until_drained: false,
             } if cs == "STATB" && duration == Duration::from_secs(60)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_tcp_peer_reregister_replaces_stale_cla() {
+        let mgr = ClaManager::new();
+        let cla1 = Arc::new(
+            hardy_tcpclv4::Tcpclv4::builder()
+                .listen("127.0.0.1:0".parse().unwrap())
+                .build()
+                .unwrap(),
+        );
+        let cla2 = Arc::new(
+            hardy_tcpclv4::Tcpclv4::builder()
+                .listen("127.0.0.1:0".parse().unwrap())
+                .build()
+                .unwrap(),
+        );
+        let addr: SocketAddr = "127.0.0.1:4556".parse().unwrap();
+
+        mgr.register_tcp_peer(cla1.clone(), addr).await;
+        mgr.register_tcp_peer(cla2.clone(), addr).await;
+
+        let peers = mgr.tcp_peers.read().await;
+        assert_eq!(peers.len(), 1);
+        assert!(Arc::ptr_eq(&peers[0].0, &cla2));
+        drop(peers);
+
+        mgr.unregister_tcp_cla(&cla2).await;
+        assert!(mgr.tcp_peers.read().await.is_empty());
+        assert!(
+            !mgr.list_peer_statuses()
+                .await
+                .iter()
+                .any(|s| s.address == addr.to_string())
+        );
+        assert!(mgr.connect_peer(&addr.to_string()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_contact_peer_reregister_and_unregister_replaces_stale_endpoint() {
+        let mgr = ClaManager::new();
+        let ep1: Arc<dyn ContactExecutionEndpoint> = Arc::new(MockEndpoint { succeed: false });
+        let ep2: Arc<dyn ContactExecutionEndpoint> = Arc::new(MockEndpoint { succeed: true });
+
+        mgr.register_contact_peer("va3nb".to_string(), None, ep1)
+            .await;
+        mgr.register_contact_peer("VA3NB".to_string(), None, ep2.clone())
+            .await;
+
+        assert_eq!(mgr.contact_peers.read().await.len(), 1);
+        mgr.connect_peer("VA3NB")
+            .await
+            .expect("re-registered healthy endpoint should replace stale one");
+
+        mgr.unregister_contact_endpoint(&ep2).await;
+        assert!(mgr.contact_peers.read().await.is_empty());
+        assert!(
+            !mgr.list_peer_statuses()
+                .await
+                .iter()
+                .any(|s| s.address == "VA3NB")
+        );
+        assert!(mgr.connect_peer("VA3NB").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_disable_and_resume_cla_with_toml_persistence_no_deadlock() {
+        use crate::cla_supervisor::ClaBuiltRuntime;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        struct NoopHandle;
+        #[hardy_async::async_trait]
+        impl ClaRuntimeHandle for NoopHandle {
+            async fn snapshot_tnc(&self) -> TncTelemetryDto {
+                TncTelemetryDto::default()
+            }
+            async fn shutdown_and_unregister(&self) {}
+        }
+
+        struct NoopFactory(Arc<AtomicUsize>);
+        #[hardy_async::async_trait]
+        impl ClaEngineFactory for NoopFactory {
+            async fn build_and_register(
+                &self,
+                _cfg: &ClaConfig,
+                _root_callsign: Option<&str>,
+            ) -> anyhow::Result<ClaBuiltRuntime> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
+                Ok(ClaBuiltRuntime {
+                    cla: Arc::new(DummyCla),
+                    init: hardy_bpa::cla::ClaInit::default(),
+                    runtime_handle: Arc::new(NoopHandle),
+                    coordinator_cmd: None,
+                    coordinator_status: None,
+                    modem_supervisor: None,
+                    cat_rx: None,
+                    cancel_tx: Some(cancel_tx),
+                    initial_error: None,
+                })
+            }
+        }
+
+        let tmp_guard = TempFileGuard(std::env::temp_dir().join(format!(
+            "dtnpm-cla-manager-test-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let tmp_path = &tmp_guard.0;
+        std::fs::write(
+            tmp_path,
+            "callsign = \"VA3NB-10\"\nnode-id = \"dtn://va3nb-10/\"\n\n[storage]\nin-memory = true\n",
+        )
+        .unwrap();
+
+        let mgr = ClaManager::new();
+        let built_count = Arc::new(AtomicUsize::new(0));
+        mgr.configure_runtime(
+            Some(tmp_path.clone()),
+            Some("VA3NB-10".to_string()),
+            Some(Arc::new(NoopFactory(built_count.clone()))),
+        )
+        .await;
+
+        let cfg = ClaConfig {
+            name: "tcpcl-f4jxq".to_string(),
+            enabled: true,
+            advertise: true,
+            aliases: vec![],
+            schedule: Some(crate::config::cla::ScheduleConfig::Recurring {
+                cron: "*/43 * * * *".to_string(),
+                duration: Duration::from_secs(300),
+            }),
+            policy: None,
+            modem_process: None,
+            cat_control: None,
+            cla_type: crate::config::cla::ClaType::TcpClv4(crate::config::cla::Tcpclv4HamConfig {
+                address: Some("0.0.0.0:4556".parse().unwrap()),
+                listeners: None,
+                require_tls: Some(false),
+                peers: Some(vec!["44.27.131.233:4556".to_string()]),
+                segment_mru: None,
+                transfer_mru: None,
+            }),
+        };
+
+        mgr.upsert_cla(cfg, true, false).await.unwrap();
+        assert_eq!(built_count.load(Ordering::SeqCst), 1);
+
+        mgr.disable_cla("tcpcl-f4jxq").await.unwrap();
+
+        let resume_res =
+            tokio::time::timeout(Duration::from_secs(3), mgr.resume_cla("tcpcl-f4jxq"))
+                .await
+                .expect("resume_cla deadlocked while persisting config");
+        resume_res.expect("resume_cla should succeed");
+        assert_eq!(built_count.load(Ordering::SeqCst), 2);
+
+        let content = std::fs::read_to_string(tmp_path).unwrap();
+        let doc: toml::Value = toml::from_str(&content).expect("persisted TOML should be valid");
+        assert!(
+            doc["clas"][0]
+                .as_table()
+                .and_then(|t| t.get("enabled"))
+                .is_none_or(|v| v == &toml::Value::Boolean(true)),
+            "persisted TOML should reflect re-enabled CLA"
+        );
+        let reloaded = crate::config::HamConfig::load(Some(tmp_path))
+            .expect("persisted TOML should round-trip through HamConfig::load");
+        assert_eq!(reloaded.clas.len(), 1);
+        assert!(reloaded.clas[0].enabled);
     }
 }

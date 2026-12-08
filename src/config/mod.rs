@@ -893,6 +893,25 @@ impl HamConfig {
         }
     }
 
+    /// Recursively removes `null` values (object fields and array elements) so `serde_json::Value` can be converted to `toml::Value`.
+    fn strip_json_nulls(val: &mut serde_json::Value) {
+        match val {
+            serde_json::Value::Object(map) => {
+                map.retain(|_, v| !v.is_null());
+                for v in map.values_mut() {
+                    Self::strip_json_nulls(v);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                arr.retain(|v| !v.is_null());
+                for v in arr.iter_mut() {
+                    Self::strip_json_nulls(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Atomically persists the `clas` section to the given TOML or YAML config file (`0600` `.tmp` + `rename`).
     pub fn persist_clas_atomic(config_path: &Path, clas: &[cla::ClaConfig]) -> anyhow::Result<()> {
         let existing = if config_path.exists() {
@@ -912,7 +931,9 @@ impl HamConfig {
             } else {
                 toml::from_str(&existing)?
             };
-            let clas_val = toml::Value::try_from(clas)?;
+            let mut clas_json = serde_json::to_value(clas)?;
+            Self::strip_json_nulls(&mut clas_json);
+            let clas_val = toml::Value::try_from(clas_json)?;
             if let Some(table) = doc.as_table_mut() {
                 table.insert("clas".to_string(), clas_val);
             }
