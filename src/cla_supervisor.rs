@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use tracing::info;
 
 use crate::cat_rigctld::{CatTelemetrySnapshot, PttTelemetryDto};
+use crate::config::ProcessPolicyConfig;
 use crate::config::cla::{ClaConfig, ClaType, ModemProcessConfig, ScheduleConfig};
 use crate::coordinator::CoordinatorWindowStatus;
 use crate::coordinator::cron::CronExpr;
@@ -247,6 +248,8 @@ pub struct ClaSummaryItem {
     pub error_detail: Option<String>,
     pub window: CoordinatorWindowStatus,
     pub modem_process: ModemProcessStatus,
+    #[serde(default)]
+    pub cat_process: ModemProcessStatus,
     pub ptt: PttTelemetryDto,
     pub cat: CatTelemetrySnapshot,
     pub tnc: TncTelemetryDto,
@@ -278,6 +281,8 @@ pub struct ClaCapabilitiesDto {
     pub supports_kiss_set_hardware: bool,
     pub has_cat_rigctld: bool,
     pub has_managed_modem: bool,
+    #[serde(default)]
+    pub has_managed_cat: bool,
     pub is_rf: bool,
     pub unidirectional: bool,
     pub config_locked_by_session: bool,
@@ -355,6 +360,7 @@ pub struct ClaBuiltRuntime {
     pub coordinator_status:
         Option<tokio::sync::watch::Receiver<crate::coordinator::CoordinatorWindowStatus>>,
     pub modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
+    pub cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_rx: Option<tokio::sync::watch::Receiver<CatTelemetrySnapshot>>,
     pub cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
     pub initial_error: Option<String>,
@@ -370,9 +376,48 @@ pub trait ClaEngineFactory: Send + Sync {
     ) -> anyhow::Result<ClaBuiltRuntime>;
 }
 
-/// Validates a `ClaConfig` dry-run without touching disk or BPA.
+/// Origin of a process configuration used to enforce the host/WebUI trust boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigTrustSource {
+    /// Loaded from the local `dtnpm.toml` / `dtnpm.yaml` file on disk.
+    LocalFile,
+    /// Submitted or modified through the WebUI / REST API.
+    WebApi,
+}
+
+/// Validates a `ClaConfig` dry-run against the default WebUI trust policy.
 #[must_use]
 pub fn validate_cla_config_dry_run(cfg: &ClaConfig, preview_windows: usize) -> ClaValidateResponse {
+    validate_cla_config_dry_run_with_policy(
+        cfg,
+        preview_windows,
+        &ProcessPolicyConfig::default(),
+        ConfigTrustSource::WebApi,
+    )
+}
+
+/// Validates a `ClaConfig` dry-run without touching disk or BPA, using the provided [`ProcessPolicyConfig`]
+/// and [`ConfigTrustSource`].
+#[must_use]
+pub fn validate_cla_config_dry_run_with_policy(
+    cfg: &ClaConfig,
+    preview_windows: usize,
+    policy: &ProcessPolicyConfig,
+    source: ConfigTrustSource,
+) -> ClaValidateResponse {
+    validate_cla_config_dry_run_with_sources(cfg, preview_windows, policy, source, source)
+}
+
+/// Validates a `ClaConfig` dry-run with independent [`ConfigTrustSource`] values for the
+/// external modem process (`modem_source`) and CAT `rigctld` process (`cat_source`).
+#[must_use]
+pub fn validate_cla_config_dry_run_with_sources(
+    cfg: &ClaConfig,
+    preview_windows: usize,
+    policy: &ProcessPolicyConfig,
+    modem_source: ConfigTrustSource,
+    cat_source: ConfigTrustSource,
+) -> ClaValidateResponse {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
@@ -497,17 +542,27 @@ pub fn validate_cla_config_dry_run(cfg: &ClaConfig, preview_windows: usize) -> C
 
     if let Some(ref cat) = cfg.cat_control
         && cat.enabled
-        && cat.poll_interval.is_zero()
     {
-        errors.push(ClaValidationIssue {
-            field: "cat-control.poll-interval".to_string(),
-            message: "CAT poll-interval must be greater than 0".to_string(),
-        });
+        if cat.poll_interval.is_zero() {
+            errors.push(ClaValidationIssue {
+                field: "cat-control.poll-interval".to_string(),
+                message: "CAT poll-interval must be greater than 0".to_string(),
+            });
+        }
+        if let Some(ref cat_proc) = cat.process
+            && cat_proc.enabled
+            && let Err(msg) = validate_managed_process_config(cat_proc, policy, cat_source)
+        {
+            errors.push(ClaValidationIssue {
+                field: "cat-control.process.binary-path".to_string(),
+                message: msg,
+            });
+        }
     }
 
     if let Some(ref modem) = cfg.modem_process
         && modem.enabled
-        && let Err(msg) = validate_modem_process_config(modem)
+        && let Err(msg) = validate_managed_process_config(modem, policy, modem_source)
     {
         errors.push(ClaValidationIssue {
             field: "modem-process.binary-path".to_string(),
@@ -552,10 +607,11 @@ pub fn validate_cla_config_dry_run(cfg: &ClaConfig, preview_windows: usize) -> C
     }
 }
 
-const ALLOWED_MODEM_BINARIES: &[&str] = &[
+const DEFAULT_ALLOWED_BINARIES: &[&str] = &[
     "direwolf",
     "mercury",
     "rigctld",
+    "rigctl",
     "esp-pdu-tnc",
     "kissattach",
     "tncattach",
@@ -565,66 +621,189 @@ const ALLOWED_MODEM_BINARIES: &[&str] = &[
     "pat",
 ];
 
-const ALLOWED_MODEM_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin", "/bin", "/sbin", "/usr/sbin"];
+const SYSTEM_BIN_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin", "/bin", "/sbin", "/usr/sbin"];
+const FORBIDDEN_VOLATILE_DIRS: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
 
-/// Validates a managed modem process configuration against path/argument injection and binary allowlisting.
-pub fn validate_modem_process_config(modem: &ModemProcessConfig) -> Result<(), String> {
-    let trimmed = modem.binary_path.trim();
-    if trimmed.is_empty() {
-        return Err("Modem binary path is required when auto-launch is enabled".to_string());
-    }
-    if trimmed.contains(['\0', '\r', '\n']) || trimmed.contains("..") {
-        return Err("Modem binary path contains unsafe characters".to_string());
-    }
-    let path = std::path::Path::new(trimmed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !ALLOWED_MODEM_BINARIES.contains(&file_name.as_str()) {
+/// Returns `true` if `addr` accepts a TCP connection within `timeout`.
+pub async fn tcp_addr_reachable(addr: SocketAddr, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
+#[cfg(unix)]
+fn check_unix_dir_invariants(dir: &std::path::Path, label: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir_str = dir_canon.to_string_lossy();
+    if FORBIDDEN_VOLATILE_DIRS
+        .iter()
+        .any(|d| dir_str == *d || dir_str.starts_with(&format!("{d}/")))
+    {
         return Err(format!(
-            "Modem binary '{file_name}' is not in the permitted modem allowlist ({})",
-            ALLOWED_MODEM_BINARIES.join(", ")
+            "{label} '{dir_str}' is in a forbidden volatile directory"
         ));
     }
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        let parent = path
-            .parent()
-            .and_then(|p| {
-                std::fs::canonicalize(p)
-                    .ok()
-                    .or_else(|| Some(p.to_path_buf()))
-            })
-            .unwrap_or_default();
-        let parent_str = parent.to_string_lossy();
-        if !ALLOWED_MODEM_DIRS.iter().any(|d| parent_str == *d) {
-            return Err(format!(
-                "Modem binary directory '{}' is not in permitted system directories",
-                parent_str
-            ));
+    if let Ok(meta) = std::fs::metadata(&dir_canon)
+        && (meta.permissions().mode() & 0o002) != 0
+    {
+        return Err(format!("{label} '{dir_str}' must not be world-writable"));
+    }
+    Ok(())
+}
+
+fn check_unix_exec_invariants(
+    path: &std::path::Path,
+    parent: Option<&std::path::Path>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(p) = parent {
+            check_unix_dir_invariants(p, "Process binary directory")?;
         }
+        if let Ok(canon_target) = std::fs::canonicalize(path)
+            && let Some(canon_parent) = canon_target.parent()
+        {
+            check_unix_dir_invariants(canon_parent, "Process binary target directory")?;
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            if !meta.is_file() {
+                return Err(format!(
+                    "Process binary '{}' must be a regular file",
+                    path.display()
+                ));
+            }
+            let mode = meta.permissions().mode();
+            if (mode & 0o002) != 0 {
+                return Err(format!(
+                    "Process binary '{}' must not be world-writable",
+                    path.display()
+                ));
+            }
+            if (mode & 0o111) == 0 {
+                return Err(format!(
+                    "Process binary '{}' is not executable",
+                    path.display()
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, parent);
+    }
+    Ok(())
+}
+
+/// Validates a managed modem or CAT process configuration against execution invariants
+/// and the layered host/WebUI trust boundary [`ProcessPolicyConfig`].
+pub fn validate_managed_process_config(
+    modem: &ModemProcessConfig,
+    policy: &ProcessPolicyConfig,
+    source: ConfigTrustSource,
+) -> Result<(), String> {
+    let trimmed = modem.binary_path.trim();
+    if trimmed.is_empty() {
+        return Err("Process binary path is required when auto-launch is enabled".to_string());
+    }
+    if trimmed.contains(['\0', '\r', '\n']) || trimmed.contains("..") {
+        return Err("Process binary path contains unsafe characters".to_string());
     }
     for arg in &modem.args {
         if arg.contains(['\0', '\r', '\n']) {
-            return Err("Modem arguments contain unsafe control characters".to_string());
+            return Err("Process arguments contain unsafe control characters".to_string());
         }
     }
     if let Some(ref wd) = modem.working_dir {
         let wd_str = wd.to_string_lossy();
         if wd_str.contains(['\0', '\r', '\n']) || wd_str.contains("..") {
-            return Err("Modem working_dir contains unsafe characters".to_string());
+            return Err("Process working_dir contains unsafe characters".to_string());
         }
+        #[cfg(unix)]
+        if wd.exists() {
+            check_unix_dir_invariants(wd, "Process working_dir")?;
+        }
+    }
+
+    let path = std::path::Path::new(trimmed);
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let parent_opt = if has_sep {
+        path.parent().filter(|p| !p.as_os_str().is_empty())
+    } else {
+        None
+    };
+
+    check_unix_exec_invariants(path, parent_opt)?;
+
+    if source == ConfigTrustSource::LocalFile && policy.allow_custom_binaries_from_config {
+        return Ok(());
+    }
+
+    if policy.allowed_binaries.iter().any(|b| b.trim() == trimmed) {
+        return Ok(());
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if let Some(parent) = parent_opt {
+        let parent_canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let in_allowed_dir = policy.allowed_dirs.iter().any(|d| {
+            let d_canon = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+            parent_canon == d_canon || parent == d.as_path()
+        });
+        if in_allowed_dir {
+            return Ok(());
+        }
+        let parent_str = parent_canon.to_string_lossy();
+        if !SYSTEM_BIN_DIRS.iter().any(|d| parent_str == *d) {
+            return Err(format!(
+                "Process binary directory '{}' is not in permitted directories (approve it in local process-policy.allowed-dirs)",
+                parent_str
+            ));
+        }
+    }
+
+    let in_default_allowlist = DEFAULT_ALLOWED_BINARIES.contains(&file_name.as_str());
+    let in_policy_names = policy.allowed_binaries.iter().any(|b| {
+        !b.contains('/') && !b.contains('\\') && b.trim().eq_ignore_ascii_case(&file_name)
+    });
+
+    if !in_default_allowlist && !in_policy_names {
+        return Err(format!(
+            "Process binary '{file_name}' is not in the permitted allowlist ({}) or local process-policy.allowed-binaries",
+            DEFAULT_ALLOWED_BINARIES.join(", ")
+        ));
     }
     Ok(())
 }
 
-/// Manages an external modem CLI child process without invoking a shell.
+/// Validates a managed modem process configuration against the default WebUI trust policy.
+pub fn validate_modem_process_config(modem: &ModemProcessConfig) -> Result<(), String> {
+    validate_managed_process_config(
+        modem,
+        &ProcessPolicyConfig::default(),
+        ConfigTrustSource::WebApi,
+    )
+}
+
+/// Manages an external modem or CAT daemon (`rigctld`) CLI child process without invoking a shell.
 pub struct ModemProcessSupervisor {
     cla_name: String,
     config: ModemProcessConfig,
     console: Arc<ClaConsoleBuffer>,
+    policy: ProcessPolicyConfig,
+    source: ConfigTrustSource,
+    probe_addr: Option<SocketAddr>,
+    log_tag: String,
     status: Arc<RwLock<ModemProcessStatus>>,
+    skip_logged: std::sync::atomic::AtomicBool,
+    start_lock: Mutex<()>,
     stop_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     reaper_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -636,17 +815,44 @@ impl ModemProcessSupervisor {
         config: ModemProcessConfig,
         console: Arc<ClaConsoleBuffer>,
     ) -> Self {
+        Self::with_options(
+            cla_name,
+            config,
+            console,
+            ProcessPolicyConfig::default(),
+            ConfigTrustSource::WebApi,
+            None,
+            "MODEM",
+        )
+    }
+
+    #[must_use]
+    pub fn with_options(
+        cla_name: impl Into<String>,
+        config: ModemProcessConfig,
+        console: Arc<ClaConsoleBuffer>,
+        policy: ProcessPolicyConfig,
+        source: ConfigTrustSource,
+        probe_addr: Option<SocketAddr>,
+        log_tag: impl Into<String>,
+    ) -> Self {
         let managed = config.enabled;
         Self {
             cla_name: cla_name.into(),
             config,
             console,
+            policy,
+            source,
+            probe_addr,
+            log_tag: log_tag.into(),
             status: Arc::new(RwLock::new(ModemProcessStatus {
                 managed,
                 running: false,
                 pid: None,
                 last_exit: None,
             })),
+            skip_logged: std::sync::atomic::AtomicBool::new(false),
+            start_lock: Mutex::new(()),
             stop_tx: Mutex::new(None),
             reaper_handle: Mutex::new(None),
         }
@@ -660,8 +866,11 @@ impl ModemProcessSupervisor {
         cla_name: &str,
         config: &ModemProcessConfig,
         console: &Arc<ClaConsoleBuffer>,
+        policy: &ProcessPolicyConfig,
+        source: ConfigTrustSource,
+        log_tag: &str,
     ) -> Result<(u32, tokio::process::Child), String> {
-        validate_modem_process_config(config)?;
+        validate_managed_process_config(config, policy, source)?;
         let mut cmd = tokio::process::Command::new(config.binary_path.trim());
         cmd.args(&config.args)
             .stdout(std::process::Stdio::piped())
@@ -669,47 +878,101 @@ impl ModemProcessSupervisor {
             .kill_on_drop(true);
         if let Some(ref wd) = config.working_dir {
             let canon = std::fs::canonicalize(wd)
-                .map_err(|e| format!("Invalid modem working_dir '{}': {e}", wd.display()))?;
+                .map_err(|e| format!("Invalid process working_dir '{}': {e}", wd.display()))?;
             cmd.current_dir(canon);
         }
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to spawn modem '{}': {e}", config.binary_path))?;
+            .map_err(|e| format!("Failed to spawn '{}' ({log_tag}): {e}", config.binary_path))?;
         let pid = child.id().unwrap_or(0);
-        info!(cla = %cla_name, pid = pid, "Started managed modem CLI process");
+        info!(cla = %cla_name, tag = %log_tag, pid = pid, "Started managed CLI process");
 
         if let Some(stdout) = child.stdout.take() {
             let console = console.clone();
             let name = cla_name.to_string();
+            let tag = log_tag.to_string();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    console.push(&name, "MODEM", line).await;
+                    console.push(&name, &tag, line).await;
                 }
             });
         }
         if let Some(stderr) = child.stderr.take() {
             let console = console.clone();
             let name = cla_name.to_string();
+            let tag = log_tag.to_string();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    console.push(&name, "MODEM", line).await;
+                    console.push(&name, &tag, line).await;
                 }
             });
         }
         Ok((pid, child))
     }
 
-    pub async fn start(&self) -> Result<Option<u32>, String> {
+    /// Ensures the managed process is running, skipping launch if `probe_addr` is already reachable.
+    pub async fn ensure_running(&self) -> Result<Option<u32>, String> {
+        let _start_guard = self.start_lock.lock().await;
+        self.ensure_running_locked().await
+    }
+
+    async fn ensure_running_locked(&self) -> Result<Option<u32>, String> {
         if !self.config.enabled {
             return Ok(None);
         }
-        self.stop().await;
+        {
+            let st = self.status.read().await;
+            if st.running {
+                return Ok(st.pid);
+            }
+        }
+        if let Some(addr) = self.probe_addr
+            && tcp_addr_reachable(addr, Duration::from_millis(500)).await
+        {
+            if !self
+                .skip_logged
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.console
+                    .push(
+                        &self.cla_name,
+                        &self.log_tag,
+                        format!(
+                            "{} already reachable at {addr} — skipping auto-launch",
+                            self.log_tag
+                        ),
+                    )
+                    .await;
+            }
+            return Ok(None);
+        }
+        self.skip_logged
+            .store(false, std::sync::atomic::Ordering::Release);
 
-        let (pid, child) =
-            Self::spawn_once_for(&self.cla_name, &self.config, &self.console).await?;
+        // Clean up any stale reaper handle from a previous stopped run.
+        if let Some(tx) = self.stop_tx.lock().await.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(mut handle) = self.reaper_handle.lock().await.take()
+            && tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+        }
+
+        let (pid, child) = Self::spawn_once_for(
+            &self.cla_name,
+            &self.config,
+            &self.console,
+            &self.policy,
+            self.source,
+            &self.log_tag,
+        )
+        .await?;
         {
             let mut st = self.status.write().await;
             st.managed = true;
@@ -725,6 +988,10 @@ impl ModemProcessSupervisor {
         let console = self.console.clone();
         let cla_name = self.cla_name.clone();
         let config = self.config.clone();
+        let policy = self.policy.clone();
+        let source = self.source;
+        let probe_addr = self.probe_addr;
+        let log_tag = self.log_tag.clone();
 
         let handle = tokio::spawn(async move {
             let mut current_child = child;
@@ -761,8 +1028,8 @@ impl ModemProcessSupervisor {
                         console
                             .push(
                                 &cla_name,
-                                "MODEM",
-                                format!("Modem process exited ({code_str})"),
+                                &log_tag,
+                                format!("Managed process exited ({code_str})"),
                             )
                             .await;
                     }
@@ -794,7 +1061,24 @@ impl ModemProcessSupervisor {
                 }
                 backoff_secs = (backoff_secs * 2).min(30);
 
-                match Self::spawn_once_for(&cla_name, &config, &console).await {
+                if let Some(addr) = probe_addr
+                    && tcp_addr_reachable(addr, Duration::from_millis(500)).await
+                {
+                    console
+                        .push(
+                            &cla_name,
+                            &log_tag,
+                            format!(
+                                "{log_tag} already reachable at {addr} — skipping auto-restart"
+                            ),
+                        )
+                        .await;
+                    break;
+                }
+
+                match Self::spawn_once_for(&cla_name, &config, &console, &policy, source, &log_tag)
+                    .await
+                {
                     Ok((new_pid, new_child)) => {
                         current_child = new_child;
                         started_at = std::time::Instant::now();
@@ -804,7 +1088,7 @@ impl ModemProcessSupervisor {
                     }
                     Err(e) => {
                         console
-                            .push(&cla_name, "MODEM", format!("Auto-restart failed: {e}"))
+                            .push(&cla_name, &log_tag, format!("Auto-restart failed: {e}"))
                             .await;
                     }
                 }
@@ -814,7 +1098,18 @@ impl ModemProcessSupervisor {
         Ok((pid > 0).then_some(pid))
     }
 
+    pub async fn start(&self) -> Result<Option<u32>, String> {
+        self.ensure_running().await
+    }
+
     pub async fn stop(&self) {
+        let _start_guard = self.start_lock.lock().await;
+        self.stop_locked().await;
+    }
+
+    async fn stop_locked(&self) {
+        self.skip_logged
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Some(tx) = self.stop_tx.lock().await.take() {
             let _ = tx.send(true);
         }
@@ -831,8 +1126,9 @@ impl ModemProcessSupervisor {
     }
 
     pub async fn restart(&self) -> Result<Option<u32>, String> {
-        self.stop().await;
-        self.start().await
+        let _start_guard = self.start_lock.lock().await;
+        self.stop_locked().await;
+        self.ensure_running_locked().await
     }
 }
 
@@ -929,5 +1225,174 @@ mod tests {
         assert!(validate_modem_process_config(&mk("/tmp/direwolf")).is_err());
         assert!(validate_modem_process_config(&mk("/tmp/direwolf.sh")).is_err());
         assert!(validate_modem_process_config(&mk("/usr/bin/direwolf.sh")).is_err());
+        assert!(validate_modem_process_config(&mk("rigctl")).is_ok());
+    }
+
+    #[test]
+    fn test_layered_process_policy_trust_boundary() {
+        let mk = |path: &str| ModemProcessConfig {
+            enabled: true,
+            preset: Default::default(),
+            binary_path: path.to_string(),
+            args: Vec::new(),
+            working_dir: None,
+            auto_restart: false,
+        };
+        let policy = ProcessPolicyConfig {
+            allowed_dirs: vec![std::path::PathBuf::from("/opt/hamradio/bin")],
+            allowed_binaries: vec!["my-custom-modem".to_string()],
+            allow_custom_binaries_from_config: true,
+        };
+
+        // Allowed via policy.allowed_dirs from both WebApi and LocalFile
+        assert!(
+            validate_managed_process_config(
+                &mk("/opt/hamradio/bin/experimental-tnc"),
+                &policy,
+                ConfigTrustSource::WebApi
+            )
+            .is_ok()
+        );
+        // Allowed via policy.allowed_binaries in system dir
+        assert!(
+            validate_managed_process_config(
+                &mk("/usr/local/bin/my-custom-modem"),
+                &policy,
+                ConfigTrustSource::WebApi
+            )
+            .is_ok()
+        );
+        // Arbitrary custom path rejected from WebApi, allowed from LocalFile when allow_custom_binaries_from_config = true
+        assert!(
+            validate_managed_process_config(
+                &mk("/home/op/dev/rigctld-fork"),
+                &policy,
+                ConfigTrustSource::WebApi
+            )
+            .is_err()
+        );
+        assert!(
+            validate_managed_process_config(
+                &mk("/home/op/dev/rigctld-fork"),
+                &policy,
+                ConfigTrustSource::LocalFile
+            )
+            .is_ok()
+        );
+        // Volatile directories like /tmp are always rejected even for LocalFile
+        assert!(
+            validate_managed_process_config(
+                &mk("/tmp/rigctld-fork"),
+                &policy,
+                ConfigTrustSource::LocalFile
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_mercury_defaults_and_custom_grace_period() {
+        let def = MercuryArqHamConfig::default();
+        assert_eq!(def.connect_timeout, Some(Duration::from_secs(180)));
+        assert_eq!(def.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(def.grace_period, Some(Duration::from_secs(30)));
+
+        let cfg = ClaConfig {
+            name: "mercury-grace".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
+                grace_period: Some(Duration::from_secs(15)),
+                ..Default::default()
+            }),
+            policy: None,
+            schedule: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let res = validate_cla_config_dry_run(&cfg, 0);
+        assert!(res.valid);
+        assert!(!res.errors.iter().any(|e| e.field == "grace-period"));
+    }
+
+    #[tokio::test]
+    async fn test_supervisor_skips_launch_when_probe_addr_is_reachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let console = Arc::new(ClaConsoleBuffer::new());
+        let sup = ModemProcessSupervisor::with_options(
+            "test-cla",
+            ModemProcessConfig {
+                enabled: true,
+                preset: Default::default(),
+                binary_path: "/nonexistent/should-not-spawn".to_string(),
+                args: Vec::new(),
+                working_dir: None,
+                auto_restart: false,
+            },
+            console.clone(),
+            ProcessPolicyConfig::default(),
+            ConfigTrustSource::WebApi,
+            Some(addr),
+            "CAT",
+        );
+
+        let pid = sup.ensure_running().await.expect("should skip cleanly");
+        assert_eq!(pid, None);
+        assert!(!sup.status().await.running);
+        // Repeated ensure_running() while reachable should not spam the console
+        let pid2 = sup.ensure_running().await.expect("should skip cleanly");
+        assert_eq!(pid2, None);
+        let entries = console.snapshot(10).await;
+        let skip_logs = entries
+            .iter()
+            .filter(|e| e.line.contains("skipping auto-launch"))
+            .count();
+        assert_eq!(skip_logs, 1);
+        drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_to_volatile_dir_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let unique = format!(
+            "dtnpm-symlink-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        );
+        let base = std::env::temp_dir().join(&unique);
+        let safe_dir = base.join("safe");
+        let target_dir = base.join("volatile");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        // Ensure safe_dir itself is 0o755 (not world-writable) while target_dir is inside /tmp
+        std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target_bin = target_dir.join("rigctld");
+        std::fs::write(&target_bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link_path = safe_dir.join("rigctld");
+        std::os::unix::fs::symlink(&target_bin, &link_path).unwrap();
+
+        let policy = ProcessPolicyConfig {
+            allowed_dirs: vec![safe_dir.clone()],
+            allowed_binaries: Vec::new(),
+            allow_custom_binaries_from_config: true,
+        };
+        let cfg = ModemProcessConfig {
+            enabled: true,
+            preset: Default::default(),
+            binary_path: link_path.to_string_lossy().to_string(),
+            args: Vec::new(),
+            working_dir: None,
+            auto_restart: false,
+        };
+
+        let res = validate_managed_process_config(&cfg, &policy, ConfigTrustSource::LocalFile);
+        assert!(res.is_err(), "symlink pointing into /tmp must be rejected");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

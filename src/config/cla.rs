@@ -59,8 +59,8 @@ pub enum ModemPreset {
     MercuryCli,
 }
 
-/// Optional managed external modem CLI subprocess configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Optional managed external modem or CAT daemon (`rigctld`) CLI subprocess configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ModemProcessConfig {
     pub enabled: bool,
@@ -73,6 +73,9 @@ pub struct ModemProcessConfig {
     #[serde(default = "default_true")]
     pub auto_restart: bool,
 }
+
+/// Alias for [`ModemProcessConfig`] when used for managed auxiliary processes such as `rigctld`.
+pub type ManagedProcessConfig = ModemProcessConfig;
 
 impl Default for ModemProcessConfig {
     fn default() -> Self {
@@ -110,6 +113,14 @@ pub struct CatControlConfig {
     pub poll_interval: Duration,
     #[serde(default = "default_tot_warning_sec")]
     pub tx_tot_warning_sec: u32,
+    /// Optional managed `rigctld` subprocess auto-launched when `rigctld_addr` is unavailable.
+    #[serde(
+        default,
+        rename = "process",
+        alias = "rigctld-process",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process: Option<ModemProcessConfig>,
 }
 
 impl Default for CatControlConfig {
@@ -119,6 +130,7 @@ impl Default for CatControlConfig {
             rigctld_addr: default_rigctld_addr(),
             poll_interval: default_cat_poll(),
             tx_tot_warning_sec: default_tot_warning_sec(),
+            process: None,
         }
     }
 }
@@ -170,6 +182,32 @@ impl ClaConfig {
     #[must_use]
     pub fn effective_aliases(&self) -> Vec<String> {
         canonical_cla_aliases(self.cla_type.type_name(), &self.aliases)
+    }
+}
+
+/// Returns the TCP control/TNC socket address to probe before auto-launching an external modem
+/// for `cfg`, if applicable (`MercuryArq::control_addr`, or `kiss-tcp` `transport.server-addr`
+/// for `ltp` / `hqfbp`).
+#[must_use]
+pub fn cla_control_probe_addr(cfg: &ClaConfig) -> Option<SocketAddr> {
+    match &cfg.cla_type {
+        ClaType::MercuryArq(m) => Some(m.control_addr),
+        ClaType::Other { cla_type, config } => {
+            let norm = cla_type.trim().to_ascii_lowercase();
+            if norm != "ltp" && norm != "hqfbp" {
+                return None;
+            }
+            let transport = config.get("transport")?;
+            let ttype = transport.get("type").and_then(|v| v.as_str())?;
+            if !ttype.eq_ignore_ascii_case("kiss-tcp") {
+                return None;
+            }
+            transport
+                .get("server-addr")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+        }
+        ClaType::TcpClv4(_) => None,
     }
 }
 
@@ -328,13 +366,13 @@ pub struct MercuryArqHamConfig {
     pub data_addr: SocketAddr,
     /// ARQ bandwidth in Hz (default: 2300).
     pub bandwidth: u32,
-    /// Idle disconnect timeout.
+    /// Idle disconnect timeout (default: 2min).
     #[serde(with = "crate::duration::serde_duration_opt", default)]
     pub idle_timeout: Option<std::time::Duration>,
     /// Grace period for in-flight bundle drain upon window expiration (default: 30s).
     #[serde(with = "crate::duration::serde_duration_opt", default)]
     pub grace_period: Option<std::time::Duration>,
-    /// Connect handshake timeout (default: 30s).
+    /// Connect handshake timeout (default: 3min).
     #[serde(with = "crate::duration::serde_duration_opt", default)]
     pub connect_timeout: Option<std::time::Duration>,
     /// Enable Mercury `MONITOR ON` passive RF / beacon listening (default: true).
@@ -351,9 +389,9 @@ impl Default for MercuryArqHamConfig {
             control_addr: default_mercury_control(),
             data_addr: default_mercury_data(),
             bandwidth: default_bandwidth(),
-            idle_timeout: None,
+            idle_timeout: Some(std::time::Duration::from_secs(120)),
             grace_period: Some(std::time::Duration::from_secs(30)),
-            connect_timeout: Some(std::time::Duration::from_secs(30)),
+            connect_timeout: Some(std::time::Duration::from_secs(180)),
             monitor_beacons: true,
             peers: Vec::new(),
         }

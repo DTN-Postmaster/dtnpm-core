@@ -73,6 +73,11 @@ pub struct HamConfig {
     #[serde(default)]
     pub tls: TlsConfig,
 
+    /// Host-only security policy for managed external modem and `rigctld` subprocesses.
+    /// Never mutable via the WebUI/REST API.
+    #[serde(default, skip_serializing_if = "ProcessPolicyConfig::is_default")]
+    pub process_policy: ProcessPolicyConfig,
+
     /// Optional filesystem path this configuration was loaded from.
     #[serde(skip)]
     pub config_path: Option<PathBuf>,
@@ -96,8 +101,35 @@ impl Default for HamConfig {
             rfc9171_validity: Some(Rfc9171ValidityConfig::default()),
             auth: AuthConfig::default(),
             tls: TlsConfig::default(),
+            process_policy: ProcessPolicyConfig::default(),
             config_path: None,
         }
+    }
+}
+
+/// Host-only trust-boundary policy for managed external modem and `rigctld` subprocesses.
+///
+/// Configured exclusively in the local `dtnpm.toml` / `dtnpm.yaml` file (not editable via WebUI/REST API).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ProcessPolicyConfig {
+    /// Additional non-world-writable directories from which any executable may be launched
+    /// (e.g. `["/opt/hamradio/bin", "/home/op/bin"]`).
+    pub allowed_dirs: Vec<PathBuf>,
+    /// Additional allowed binary names (in system directories) or exact absolute executable paths.
+    pub allowed_binaries: Vec<String>,
+    /// When `true`, binaries declared directly in the local config file bypass the WebUI allowlist
+    /// (execution invariants such as no-shell, non-world-writable permissions, and no control chars
+    /// are still enforced).
+    pub allow_custom_binaries_from_config: bool,
+}
+
+impl ProcessPolicyConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.allowed_dirs.is_empty()
+            && self.allowed_binaries.is_empty()
+            && !self.allow_custom_binaries_from_config
     }
 }
 

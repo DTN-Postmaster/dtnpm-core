@@ -1,7 +1,7 @@
 //! Zero-dependency human-readable duration parser, formatter, and `serde` helpers.
 //!
 //! Replaces `humantime` for configuration serialization/deserialization
-//! (e.g. `"30s"`, `"500ms"`, `"1h 30mn 5s"`, `"24h"`).
+//! (e.g. `"30s"`, `"500ms"`, `"1h 30min 5s"`, `"24h"`).
 
 use std::fmt;
 use std::time::Duration;
@@ -32,7 +32,7 @@ const NANOS_PER_SEC: u128 = 1_000_000_000;
 const NANOS_PER_MILLI: u128 = 1_000_000;
 const NANOS_PER_MICRO: u128 = 1_000;
 
-/// Parses a human-readable duration string (e.g., `"30s"`, `"500ms"`, `"1h 30mn 5s"`, `"2mn30s"`, `"2m30s"`).
+/// Parses a human-readable duration string (e.g., `"30s"`, `"500ms"`, `"1h 30min 5s"`, `"2mn30s"`, `"2m30s"`).
 pub fn parse_duration(input: &str) -> Result<Duration, DurationParseError> {
     let s = input.trim();
     if s.is_empty() {
@@ -110,7 +110,7 @@ pub fn parse_duration(input: &str) -> Result<Duration, DurationParseError> {
     Ok(Duration::new(secs, subsec_nanos))
 }
 
-/// Formats a [`Duration`] into a compact human-readable string (e.g., `"30s"`, `"1mn 30s"`, `"500ms"`).
+/// Formats a [`Duration`] into a compact human-readable string (e.g., `"30s"`, `"1min 30s"`, `"500ms"`).
 #[must_use]
 pub fn format_duration(duration: Duration) -> String {
     if duration.is_zero() {
@@ -134,7 +134,7 @@ pub fn format_duration(duration: Duration) -> String {
         parts.push(format!("{hours}h"));
     }
     if mins > 0 {
-        parts.push(format!("{mins}mn"));
+        parts.push(format!("{mins}min"));
     }
     if secs > 0 {
         parts.push(format!("{secs}s"));
@@ -212,9 +212,9 @@ mod tests {
             ("500ms", Duration::from_millis(500)),
             ("30s", Duration::from_secs(30)),
             ("1d", Duration::from_secs(86_400)),
-            ("1h 30mn 5s", Duration::from_secs(5405)),
+            ("1h 30min 5s", Duration::from_secs(5405)),
             (
-                "1d 2h 3mn 4s",
+                "1d 2h 3min 4s",
                 Duration::from_secs(86_400 + 7_200 + 180 + 4),
             ),
             ("100us", Duration::from_micros(100)),
@@ -226,6 +226,10 @@ mod tests {
             assert_eq!(format_duration(parsed), text);
         }
 
+        assert_eq!(
+            parse_duration("1h 30mn 5s").unwrap(),
+            Duration::from_secs(5405)
+        );
         assert_eq!(parse_duration("2mn30s").unwrap(), Duration::from_secs(150));
         assert_eq!(parse_duration("2m30s").unwrap(), Duration::from_secs(150));
         assert_eq!(parse_duration("5min").unwrap(), Duration::from_secs(300));
