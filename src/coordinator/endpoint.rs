@@ -43,6 +43,13 @@ impl ContactExecutionEndpoint for TcpclContactEndpoint {
         _callsign: &str,
         _node_id: Option<&NodeId>,
     ) -> Result<(), String> {
+        if self.is_active().await {
+            tracing::debug!(
+                "Scheduled contact window opened for TCPCL peer {}: session already active, skipping dial",
+                self.peer_addr
+            );
+            return Ok(());
+        }
         tracing::info!(
             "Scheduled contact window opened for TCPCL peer {}",
             self.peer_addr

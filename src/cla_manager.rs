@@ -4,16 +4,17 @@ use crate::cat_rigctld::{CatTelemetrySnapshot, PttTotTracker};
 use crate::cla_supervisor::{
     ClaCapabilitiesDto, ClaConsoleBuffer, ClaConsoleEntry, ClaDetailResponse, ClaEngineFactory,
     ClaOperationalState, ClaOverviewListResponse, ClaQueueSummaryDto, ClaQueuedBundleDto,
-    ClaRuntimeHandle, ClaSummaryItem, ClaTelemetryItem, InFlightTransferDto, ModemProcessStatus,
-    ModemProcessSupervisor, NodeLinkHealthSummary, TncTelemetryDto, now_epoch_ms,
-    recommended_quick_action, sort_clas_by_priority,
+    ClaRuntimeHandle, ClaSummaryItem, ClaTelemetryItem, ConfigTrustSource, InFlightTransferDto,
+    ModemProcessStatus, ModemProcessSupervisor, NodeLinkHealthSummary, TncTelemetryDto,
+    now_epoch_ms, recommended_quick_action, sort_clas_by_priority,
 };
-use crate::config::cla::ClaConfig;
+use crate::config::ProcessPolicyConfig;
+use crate::config::cla::{ClaConfig, ModemProcessConfig};
 use crate::coordinator::{ContactExecutionEndpoint, CoordinatorCommand, CoordinatorWindowStatus};
 use crate::kiss_hw::KissHardwareRequest;
 use hardy_bpv7::eid::NodeId;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,6 +47,28 @@ fn now_iso() -> String {
 }
 
 type RegisteredTcpPeer = (Arc<hardy_tcpclv4::Tcpclv4>, SocketAddr);
+type SharedCatSupervisorEntry = (Arc<ModemProcessSupervisor>, HashSet<String>);
+
+/// Key identifying a managed subprocess configuration loaded from the local config file
+/// (`binary_path`, `args`, `working_dir`) so WebUI edits cannot alter args or working_dir
+/// while inheriting `LocalFile` trust.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrustedProcessKey {
+    binary_path: String,
+    args: Vec<String>,
+    working_dir: Option<PathBuf>,
+}
+
+impl TrustedProcessKey {
+    #[must_use]
+    pub fn from_config(cfg: &ModemProcessConfig) -> Self {
+        Self {
+            binary_path: cfg.binary_path.trim().to_string(),
+            args: cfg.args.clone(),
+            working_dir: cfg.working_dir.clone(),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct RegisteredContactPeer {
@@ -64,6 +87,7 @@ pub struct ManagedClaEntry {
     pub coordinator_cmd: Option<mpsc::Sender<CoordinatorCommand>>,
     pub coordinator_status: Option<watch::Receiver<CoordinatorWindowStatus>>,
     pub modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
+    pub cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
     pub cancel_tx: Option<watch::Sender<bool>>,
     pub ptt_tracker: Arc<std::sync::Mutex<PttTotTracker>>,
@@ -96,6 +120,7 @@ impl ManagedClaEntry {
             coordinator_cmd: None,
             coordinator_status: None,
             modem_supervisor: None,
+            cat_supervisor: None,
             cat_rx: None,
             cancel_tx: None,
             ptt_tracker: Arc::new(std::sync::Mutex::new(PttTotTracker::new(tot_sec))),
@@ -124,6 +149,10 @@ pub struct ClaManager {
     initialized: Arc<std::sync::atomic::AtomicBool>,
     telemetry_tx: Arc<tokio::sync::OnceCell<tokio::sync::broadcast::Sender<Vec<ClaTelemetryItem>>>>,
     heard_store: Arc<RwLock<Option<Arc<crate::heard_store::HeardStore>>>>,
+    process_policy: Arc<RwLock<ProcessPolicyConfig>>,
+    local_trusted_processes: Arc<RwLock<HashSet<TrustedProcessKey>>>,
+    cat_supervisors: Arc<RwLock<HashMap<SocketAddr, SharedCatSupervisorEntry>>>,
+    tcp_dial_locks: Arc<RwLock<HashMap<SocketAddr, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Read-only CLA peer summary used by [`crate::atlas::AtlasDirectory`].
@@ -156,6 +185,7 @@ struct EntrySnapshotInput {
     runtime_handle: Option<Arc<dyn ClaRuntimeHandle>>,
     coordinator_status: Option<watch::Receiver<CoordinatorWindowStatus>>,
     modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
+    cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
     cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
     ptt_tracker: Arc<std::sync::Mutex<PttTotTracker>>,
     console: Arc<ClaConsoleBuffer>,
@@ -197,6 +227,119 @@ impl ClaManager {
         *self.engine_factory.write().await = factory;
         self.initialized
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Sets the host-only process policy used when spawning or validating managed subprocesses.
+    pub async fn set_process_policy(&self, policy: ProcessPolicyConfig) {
+        *self.process_policy.write().await = policy;
+    }
+
+    /// Returns a snapshot of the host-only process policy.
+    pub async fn process_policy(&self) -> ProcessPolicyConfig {
+        self.process_policy.read().await.clone()
+    }
+
+    /// Registers a managed process configuration loaded from the local config file as trusted
+    /// under `LocalFile` policy (keyed by exact `(binary_path, args, working_dir)`).
+    pub async fn register_local_trusted_process(&self, cfg: &ModemProcessConfig) {
+        if !cfg.binary_path.trim().is_empty() {
+            self.local_trusted_processes
+                .write()
+                .await
+                .insert(TrustedProcessKey::from_config(cfg));
+        }
+    }
+
+    /// Returns `true` if `cfg` matches a process configuration loaded from the local config file.
+    pub async fn is_local_trusted_process(&self, cfg: &ModemProcessConfig) -> bool {
+        self.local_trusted_processes
+            .read()
+            .await
+            .contains(&TrustedProcessKey::from_config(cfg))
+    }
+
+    /// Returns a clone of the stored [`ClaConfig`] for `name`, if registered.
+    pub async fn get_cla_config(&self, name: &str) -> Option<ClaConfig> {
+        self.managed_clas
+            .read()
+            .await
+            .get(name)
+            .map(|e| e.config.clone())
+    }
+
+    /// Acquires (or reuses) a shared `rigctld` supervisor keyed by `addr` so multiple CLAs
+    /// targeting the same `rigctld` socket never double-spawn.
+    pub async fn acquire_cat_supervisor(
+        &self,
+        cla_name: &str,
+        addr: SocketAddr,
+        proc_cfg: ModemProcessConfig,
+        console: Arc<ClaConsoleBuffer>,
+        source: ConfigTrustSource,
+    ) -> Arc<ModemProcessSupervisor> {
+        let policy = self.process_policy().await;
+        let mut map = self.cat_supervisors.write().await;
+        if let Some((sup, refs)) = map.get_mut(&addr) {
+            refs.insert(cla_name.to_string());
+            return sup.clone();
+        }
+        let sup = Arc::new(ModemProcessSupervisor::with_options(
+            cla_name.to_string(),
+            proc_cfg,
+            console,
+            policy,
+            source,
+            Some(addr),
+            "CAT",
+        ));
+        let mut refs = HashSet::new();
+        refs.insert(cla_name.to_string());
+        map.insert(addr, (sup.clone(), refs));
+        sup
+    }
+
+    /// Releases `cla_name`'s reference to any shared `rigctld` supervisor, stopping it only
+    /// when the last referencing CLA is removed/disabled/reloaded.
+    pub async fn release_cat_supervisor(&self, cla_name: &str) {
+        let mut to_stop = Vec::new();
+        {
+            let mut map = self.cat_supervisors.write().await;
+            let mut empty_addrs = Vec::new();
+            for (addr, (sup, refs)) in map.iter_mut() {
+                if refs.remove(cla_name) && refs.is_empty() {
+                    empty_addrs.push(*addr);
+                    to_stop.push(sup.clone());
+                }
+            }
+            for addr in empty_addrs {
+                map.remove(&addr);
+            }
+        }
+        for sup in to_stop {
+            sup.stop().await;
+        }
+    }
+
+    /// Ensures any configured external modem and `rigctld` processes for `cla_name` are running
+    /// (skipping launch if their control/CAT addresses are already reachable).
+    pub async fn ensure_aux_processes_running(&self, cla_name: &str) {
+        let (modem_sup, cat_sup) = {
+            let guard = self.managed_clas.read().await;
+            match guard.get(cla_name) {
+                Some(entry) => (entry.modem_supervisor.clone(), entry.cat_supervisor.clone()),
+                None => return,
+            }
+        };
+        if let Some(sup) = cat_sup
+            && let Err(e) = sup.ensure_running().await
+        {
+            warn!(cla = %cla_name, "Failed to auto-launch CAT rigctld: {e}");
+        }
+        if let Some(sup) = modem_sup
+            && let Err(e) = sup.ensure_running().await
+        {
+            warn!(cla = %cla_name, "Failed to auto-launch external modem: {e}");
+        }
     }
 
     /// Registers or updates a managed CLA entry.
@@ -319,6 +462,7 @@ impl ClaManager {
             runtime_handle: entry.runtime_handle.clone(),
             coordinator_status: entry.coordinator_status.clone(),
             modem_supervisor: entry.modem_supervisor.clone(),
+            cat_supervisor: entry.cat_supervisor.clone(),
             cat_rx: entry.cat_rx.clone(),
             ptt_tracker: entry.ptt_tracker.clone(),
             console: entry.console.clone(),
@@ -347,6 +491,11 @@ impl ClaManager {
             .map(|rx| rx.borrow().clone())
             .unwrap_or_default();
         let modem_process = if let Some(ref sup) = snap.modem_supervisor {
+            sup.status().await
+        } else {
+            ModemProcessStatus::default()
+        };
+        let cat_process = if let Some(ref sup) = snap.cat_supervisor {
             sup.status().await
         } else {
             ModemProcessStatus::default()
@@ -404,6 +553,7 @@ impl ClaManager {
             error_detail: snap.error_detail,
             window,
             modem_process,
+            cat_process,
             ptt,
             cat,
             tnc,
@@ -455,6 +605,11 @@ impl ClaManager {
         };
         let console_arc = snap.console.clone();
         let has_cat = snap.config.cat_control.as_ref().is_some_and(|c| c.enabled);
+        let has_managed_cat = snap
+            .config
+            .cat_control
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.process.as_ref().is_some_and(|p| p.enabled));
         let has_modem = snap
             .config
             .modem_process
@@ -474,6 +629,7 @@ impl ClaManager {
                 .is_some_and(|k| k.supports_set_hardware),
             has_cat_rigctld: has_cat,
             has_managed_modem: has_modem,
+            has_managed_cat,
             is_rf,
             unidirectional: summary.unidirectional,
             config_locked_by_session: summary.state.is_config_network_locked(),
@@ -535,6 +691,8 @@ impl ClaManager {
             (entry.coordinator_cmd.clone(), entry.runtime_handle.clone())
         };
 
+        self.ensure_aux_processes_running(name).await;
+
         if let Some(tx) = coord_cmd {
             tx.send(CoordinatorCommand::OpenOpportunisticWindow {
                 callsign: peer.clone(),
@@ -585,6 +743,8 @@ impl ClaManager {
             entry.active_peer = None;
             (entry.coordinator_cmd.clone(), entry.runtime_handle.clone())
         };
+
+        self.ensure_aux_processes_running(name).await;
 
         if let Some(tx) = coord_cmd {
             let _ = tx.send(CoordinatorCommand::PauseByUser).await;
@@ -644,6 +804,7 @@ impl ClaManager {
                             entry.coordinator_cmd = built.coordinator_cmd;
                             entry.coordinator_status = built.coordinator_status;
                             entry.modem_supervisor = built.modem_supervisor;
+                            entry.cat_supervisor = built.cat_supervisor;
                             entry.cat_rx = built.cat_rx;
                             entry.cancel_tx = built.cancel_tx;
                             entry.error_detail = built.initial_error;
@@ -688,6 +849,7 @@ impl ClaManager {
             entry.state = ClaOperationalState::Disabled;
             entry.active_peer = None;
             entry.cat_rx = None;
+            entry.cat_supervisor = None;
             entry.coordinator_status = None;
             (
                 entry.runtime_handle.take(),
@@ -708,6 +870,7 @@ impl ClaManager {
         if let Some(m) = modem {
             m.stop().await;
         }
+        self.release_cat_supervisor(name).await;
         self.persist_if_configured().await?;
         Ok(())
     }
@@ -893,6 +1056,7 @@ impl ClaManager {
             if let Some(m) = old_modem {
                 m.stop().await;
             }
+            self.release_cat_supervisor(&name).await;
         }
 
         let mut entry = ManagedClaEntry::from_config(cfg.clone());
@@ -909,6 +1073,7 @@ impl ClaManager {
                     entry.coordinator_cmd = built.coordinator_cmd;
                     entry.coordinator_status = built.coordinator_status;
                     entry.modem_supervisor = built.modem_supervisor;
+                    entry.cat_supervisor = built.cat_supervisor;
                     entry.cat_rx = built.cat_rx;
                     entry.cancel_tx = built.cancel_tx;
                     if let Some(err) = built.initial_error {
@@ -959,8 +1124,48 @@ impl ClaManager {
         if let Some(sup) = entry.modem_supervisor {
             sup.stop().await;
         }
+        self.release_cat_supervisor(name).await;
+        self.prune_local_trusted_processes(&entry.config).await;
         self.persist_if_configured().await?;
         Ok(())
+    }
+
+    /// Removes any [`TrustedProcessKey`] entries associated with `removed_cfg` that are no
+    /// longer referenced by any remaining CLA in `managed_clas`.
+    async fn prune_local_trusted_processes(&self, removed_cfg: &ClaConfig) {
+        let mut candidates = Vec::new();
+        if let Some(ref m) = removed_cfg.modem_process {
+            candidates.push(TrustedProcessKey::from_config(m));
+        }
+        if let Some(ref c) = removed_cfg.cat_control
+            && let Some(ref p) = c.process
+        {
+            candidates.push(TrustedProcessKey::from_config(p));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let still_used: HashSet<TrustedProcessKey> = {
+            let guard = self.managed_clas.read().await;
+            let mut used = HashSet::new();
+            for entry in guard.values() {
+                if let Some(ref m) = entry.config.modem_process {
+                    used.insert(TrustedProcessKey::from_config(m));
+                }
+                if let Some(ref c) = entry.config.cat_control
+                    && let Some(ref p) = c.process
+                {
+                    used.insert(TrustedProcessKey::from_config(p));
+                }
+            }
+            used
+        };
+        let mut trusted = self.local_trusted_processes.write().await;
+        for key in candidates {
+            if !still_used.contains(&key) {
+                trusted.remove(&key);
+            }
+        }
     }
 
     async fn persist_if_configured(&self) -> Result<(), String> {
@@ -997,26 +1202,33 @@ impl ClaManager {
     }
 
     /// Removes all `tcp_peers` entries associated with a shutting-down TCPCLv4 CLA instance,
-    /// along with their tracked peer statuses.
+    /// along with any tracked peer statuses and dial locks no longer referenced by any remaining CLA.
     pub async fn unregister_tcp_cla(&self, cla: &Arc<hardy_tcpclv4::Tcpclv4>) {
-        let removed_keys: Vec<String> = {
+        let (removed_addrs, remaining_addrs): (Vec<SocketAddr>, HashSet<SocketAddr>) = {
             let mut guard = self.tcp_peers.write().await;
             let mut removed = Vec::new();
             guard.retain(|(existing_cla, addr)| {
                 if Arc::ptr_eq(existing_cla, cla) {
-                    removed.push(addr.to_string());
+                    removed.push(*addr);
                     false
                 } else {
                     true
                 }
             });
-            removed
+            let remaining = guard.iter().map(|(_, addr)| *addr).collect();
+            (removed, remaining)
         };
-        if !removed_keys.is_empty() {
-            let mut st = self.statuses.write().await;
-            for key in removed_keys {
-                st.remove(&key);
+        if !removed_addrs.is_empty() {
+            {
+                let mut st = self.statuses.write().await;
+                for addr in &removed_addrs {
+                    if !remaining_addrs.contains(addr) {
+                        st.remove(&addr.to_string());
+                    }
+                }
             }
+            let mut locks = self.tcp_dial_locks.write().await;
+            locks.retain(|addr, _| remaining_addrs.contains(addr));
         }
     }
 
@@ -1088,18 +1300,107 @@ impl ClaManager {
         self.set_status_by_key(&addr.to_string(), status).await;
     }
 
-    /// Checks if a peer is currently marked as connected.
+    async fn tcp_dial_lock(&self, addr: SocketAddr) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.tcp_dial_locks.write().await;
+        guard
+            .entry(addr)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn reconcile_tcp_status(
+        &self,
+        cla: &Arc<hardy_tcpclv4::Tcpclv4>,
+        addr: &SocketAddr,
+    ) -> bool {
+        let live = cla.is_connected(addr);
+        let cached = {
+            let st = self.statuses.read().await;
+            st.get(&addr.to_string()).map(|info| info.status)
+        };
+        if live && cached != Some(PeerConnectionStatus::Connected) {
+            self.set_peer_status(*addr, PeerConnectionStatus::Connected)
+                .await;
+        } else if !live && cached == Some(PeerConnectionStatus::Connected) {
+            self.set_peer_status(*addr, PeerConnectionStatus::Disconnected)
+                .await;
+        }
+        live
+    }
+
+    /// Checks if a peer is currently connected, preferring live TCPCLv4 session
+    /// state for registered TCP peers and reconciling cached status on drift.
     pub async fn is_peer_connected(&self, addr: &SocketAddr) -> bool {
+        let matched_cla = {
+            let guard = self.tcp_peers.read().await;
+            guard
+                .iter()
+                .find(|(_, peer_addr)| peer_addr == addr)
+                .map(|(cla, _)| cla.clone())
+        };
+
+        if let Some(cla) = matched_cla {
+            return self.reconcile_tcp_status(&cla, addr).await;
+        }
+
         let st = self.statuses.read().await;
         st.get(&addr.to_string())
             .map(|info| info.status == PeerConnectionStatus::Connected)
             .unwrap_or(false)
     }
 
-    /// Returns a list of all tracked peer statuses.
+    /// Returns a list of all tracked peer statuses, reconciling TCPCLv4 peers
+    /// against their live session state so dropped peers never appear `Connected`.
     pub async fn list_peer_statuses(&self) -> Vec<PeerStatusInfo> {
+        let tcp_snapshot: Vec<RegisteredTcpPeer> = self.tcp_peers.read().await.clone();
+        for (cla, addr) in tcp_snapshot {
+            let _ = self.reconcile_tcp_status(&cla, &addr).await;
+        }
         let st = self.statuses.read().await;
         st.values().cloned().collect()
+    }
+
+    /// Initiates a serialized TCPCLv4 connection to `addr` on `cla`, skipping
+    /// the dial if a live session already exists.
+    ///
+    /// Returns `Ok(true)` if a new session was established, or `Ok(false)` if
+    /// a live session was already present.
+    pub async fn connect_tcp_peer(
+        &self,
+        cla: &Arc<hardy_tcpclv4::Tcpclv4>,
+        addr: SocketAddr,
+    ) -> anyhow::Result<bool> {
+        let dial_lock = self.tcp_dial_lock(addr).await;
+        let _dial_guard = dial_lock.lock().await;
+
+        if cla.is_connected(&addr) {
+            tracing::debug!(
+                "TCPCL peer {} already has an active session; skipping duplicate dial",
+                addr
+            );
+            self.set_peer_status(addr, PeerConnectionStatus::Connected)
+                .await;
+            return Ok(false);
+        }
+
+        info!("Connection attempt initiated for TCPCL peer {}", addr);
+        self.set_peer_status(addr, PeerConnectionStatus::Connecting)
+            .await;
+
+        match cla.connect(&addr).await {
+            Ok(()) => {
+                info!("TCPCL connection to {} established successfully", addr);
+                self.set_peer_status(addr, PeerConnectionStatus::Connected)
+                    .await;
+                Ok(true)
+            }
+            Err(e) => {
+                warn!("TCPCL connection to {} failed: {}", addr, e);
+                self.set_peer_status(addr, PeerConnectionStatus::Disconnected)
+                    .await;
+                anyhow::bail!("TCPCL connection to {} failed: {e}", addr);
+            }
+        }
     }
 
     /// Initiates an active connection attempt to a specified peer address or callsign.
@@ -1121,24 +1422,8 @@ impl ClaManager {
         };
 
         if let Some((cla, addr)) = matched_tcp {
-            info!("Connection attempt initiated for TCPCL peer {}", addr);
-            self.set_peer_status(addr, PeerConnectionStatus::Connecting)
-                .await;
-
-            match cla.connect(&addr).await {
-                Ok(()) => {
-                    info!("TCPCL connection to {} established successfully", addr);
-                    self.set_peer_status(addr, PeerConnectionStatus::Connected)
-                        .await;
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!("TCPCL connection to {} failed: {}", addr, e);
-                    self.set_peer_status(addr, PeerConnectionStatus::Disconnected)
-                        .await;
-                    anyhow::bail!("TCPCL connection to {} failed: {e}", addr);
-                }
-            }
+            self.connect_tcp_peer(&cla, addr).await?;
+            return Ok(());
         }
 
         let matched_contact = {
@@ -1474,6 +1759,7 @@ mod tests {
                     coordinator_cmd: None,
                     coordinator_status: None,
                     modem_supervisor: None,
+                    cat_supervisor: None,
                     cat_rx: None,
                     cancel_tx: Some(cancel_tx),
                     initial_error: None,
@@ -1677,6 +1963,7 @@ mod tests {
                     coordinator_cmd: None,
                     coordinator_status: None,
                     modem_supervisor: None,
+                    cat_supervisor: None,
                     cat_rx: None,
                     cancel_tx: Some(cancel_tx),
                     initial_error: None,
@@ -1755,5 +2042,88 @@ mod tests {
             .expect("persisted TOML should round-trip through HamConfig::load");
         assert_eq!(reloaded.clas.len(), 1);
         assert!(reloaded.clas[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn test_shared_cat_supervisor_deduplication() {
+        let mgr = ClaManager::new();
+        let addr: SocketAddr = "127.0.0.1:4532".parse().unwrap();
+        let console = Arc::new(ClaConsoleBuffer::new());
+        let proc_cfg = ModemProcessConfig {
+            enabled: true,
+            preset: Default::default(),
+            binary_path: "/usr/bin/rigctld".to_string(),
+            args: vec!["-m".to_string(), "1".to_string()],
+            working_dir: None,
+            auto_restart: true,
+        };
+
+        let sup1 = mgr
+            .acquire_cat_supervisor(
+                "cla-a",
+                addr,
+                proc_cfg.clone(),
+                console.clone(),
+                ConfigTrustSource::WebApi,
+            )
+            .await;
+        let sup2 = mgr
+            .acquire_cat_supervisor(
+                "cla-b",
+                addr,
+                proc_cfg.clone(),
+                console.clone(),
+                ConfigTrustSource::WebApi,
+            )
+            .await;
+        assert!(Arc::ptr_eq(&sup1, &sup2));
+
+        // Releasing cla-a keeps the shared entry until cla-b is also released
+        mgr.release_cat_supervisor("cla-a").await;
+        assert_eq!(mgr.cat_supervisors.read().await.len(), 1);
+
+        mgr.release_cat_supervisor("cla-b").await;
+        assert_eq!(mgr.cat_supervisors.read().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_local_trusted_process_requires_exact_args_and_workdir() {
+        let mgr = ClaManager::new();
+        let proc_cfg = ModemProcessConfig {
+            enabled: true,
+            preset: Default::default(),
+            binary_path: "/opt/custom/bin/my-modem".to_string(),
+            args: vec!["-p".to_string(), "8300".to_string()],
+            working_dir: Some(PathBuf::from("/var/lib/dtnpm")),
+            auto_restart: true,
+        };
+        mgr.register_local_trusted_process(&proc_cfg).await;
+        assert!(mgr.is_local_trusted_process(&proc_cfg).await);
+
+        let mut modified_args = proc_cfg.clone();
+        modified_args.args = vec!["-e".to_string(), "/bin/sh".to_string()];
+        assert!(!mgr.is_local_trusted_process(&modified_args).await);
+
+        let mut modified_wd = proc_cfg.clone();
+        modified_wd.working_dir = Some(PathBuf::from("/etc"));
+        assert!(!mgr.is_local_trusted_process(&modified_wd).await);
+
+        // Registering a CLA with this process, then deleting it, prunes the trusted key
+        let mut cla_cfg = ClaConfig {
+            name: "prune-test".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: crate::config::cla::ClaType::TcpClv4(Default::default()),
+            policy: None,
+            schedule: None,
+            aliases: Vec::new(),
+            modem_process: Some(proc_cfg.clone()),
+            cat_control: None,
+        };
+        cla_cfg.modem_process = Some(proc_cfg.clone());
+        mgr.register_managed_cla(ManagedClaEntry::from_config(cla_cfg))
+            .await;
+        mgr.delete_cla("prune-test").await.unwrap();
+        assert!(!mgr.is_local_trusted_process(&proc_cfg).await);
     }
 }
