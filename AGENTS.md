@@ -35,8 +35,9 @@ Provide the foundational and shared building blocks of the DTN Postmaster ecosys
    - All code under `src/` must be 100% free of `.unwrap()`, `.expect()`, and `panic!`.
    - Use `?`, `thiserror`, and safe conversions.
    - Strict validation: `-D warnings -D clippy::unwrap_used -D clippy::panic`.
-2. **Architecture Decision Records (ADRs)**:
+2. **Architecture Decision Records (ADRs) & Deprecation Discipline**:
    - Every architectural decision must be documented under `adr/` and indexed in [adr/README.md](adr/README.md).
+   - When an ADR supersedes an older mechanism (e.g., ADR 16 retaining expired `chat_messages` / `files_bundles` until synchronous `InternalStorage::ensure_capacity` LRU eviction), mark the old entrypoint `#[deprecated]` or remove it in the same commit, forbid `#[allow(deprecated)]` in production `src/`, and verify with `./scripts/check-adr-invariants.py .`.
 3. **Documentation Language**:
    - English must be used as the language for all documentation, unless the file is suffixed with `.fr.md` or another language is explicitly requested in the prompt.
 
@@ -48,4 +49,6 @@ Provide the foundational and shared building blocks of the DTN Postmaster ecosys
 - `cargo clippy --offline --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::panic`
 - `cargo test --offline --all-features`
 - `./scripts/check-security.sh --strict`
+- `python3 ./scripts/check-adr-invariants.py .`
+- `python3 ./scripts/check-parity.py`
 - `./scripts/check-coverage.sh --summary-only`

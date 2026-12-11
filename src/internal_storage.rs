@@ -1382,6 +1382,9 @@ impl InternalStorage {
 
     /// Purges all non-sticky bundles/messages whose `expiry_timestamp <= now_ms`.
     /// Returns the total number of items deleted.
+    ///
+    /// Note: Under ADR 16, this is for explicit/manual cleanup only and is not run automatically
+    /// in the background; expired items remain stored until LRU quota eviction via `ensure_capacity`.
     pub fn purge_expired(&self, now_ms: i64) -> anyhow::Result<usize> {
         let conn = self
             .conn
@@ -1861,7 +1864,13 @@ impl InternalStorage {
     }
 }
 
-/// Spawns the background expiration reaper task that sleeps until the next earliest deadline.
+/// Spawns the legacy background expiration reaper task that sleeps until the next earliest deadline.
+///
+/// Deprecated per ADR 16: expired application bundles are retained in SQLite with visual
+/// expiration indicators and only evicted synchronously via [`InternalStorage::ensure_capacity`].
+#[deprecated(
+    note = "Per ADR 16, expired application bundles are retained until LRU quota eviction via InternalStorage::ensure_capacity"
+)]
 pub fn spawn_expiration_reaper(
     storage: InternalStorage,
     service_tracker: crate::service_tracker::ServiceTracker,
@@ -3021,5 +3030,83 @@ mod tests {
             .get_conversation_messages("dtn://statb/chat")
             .unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn test_expired_chat_messages_retained_under_quota() {
+        let storage = InternalStorage::new_in_memory_with_quota(10 * 1024 * 1024).unwrap();
+        let now_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+
+        let expired_msg = ChatMessage {
+            id: "expired-chat-1".to_string(),
+            conversation_peer: "dtn://f4jxq/chat".to_string(),
+            sender_eid: "dtn://f4jxq/chat".to_string(),
+            recipient_eid: "dtn://stata/chat".to_string(),
+            content: "Expired message retained under ADR 16".to_string(),
+            direction: "inbound".to_string(),
+            status: "received".to_string(),
+            is_read: false,
+            is_sticky: false,
+            timestamp: now_ms - 7_200_000,
+            expiry_timestamp: now_ms - 3_600_000,
+            created_at: "2026-11-04T10:00:00Z".to_string(),
+            auth_status: "unsigned".to_string(),
+            delivery_status: None,
+            delivery_reason: None,
+            delivery_updated_at: None,
+        };
+        storage.insert_message(&expired_msg).unwrap();
+
+        let active_msg = ChatMessage {
+            id: "active-chat-2".to_string(),
+            conversation_peer: "dtn://f4jxq/chat".to_string(),
+            sender_eid: "dtn://stata/chat".to_string(),
+            recipient_eid: "dtn://f4jxq/chat".to_string(),
+            content: "Active message".to_string(),
+            direction: "outbound".to_string(),
+            status: "sent".to_string(),
+            is_read: true,
+            is_sticky: false,
+            timestamp: now_ms,
+            expiry_timestamp: now_ms + 3_600_000,
+            created_at: "2026-11-04T12:00:00Z".to_string(),
+            auth_status: "unsigned".to_string(),
+            delivery_status: None,
+            delivery_reason: None,
+            delivery_updated_at: None,
+        };
+        storage.insert_message(&active_msg).unwrap();
+
+        let no_expiry_msg = ChatMessage {
+            id: "no-expiry-chat-3".to_string(),
+            conversation_peer: "dtn://f4jxq/chat".to_string(),
+            sender_eid: "dtn://f4jxq/chat".to_string(),
+            recipient_eid: "dtn://stata/chat".to_string(),
+            content: "No-expiry message".to_string(),
+            direction: "inbound".to_string(),
+            status: "received".to_string(),
+            is_read: true,
+            is_sticky: false,
+            timestamp: now_ms - 1_000,
+            expiry_timestamp: 0,
+            created_at: "2026-11-04T11:59:59Z".to_string(),
+            auth_status: "unsigned".to_string(),
+            delivery_status: None,
+            delivery_reason: None,
+            delivery_updated_at: None,
+        };
+        storage.insert_message(&no_expiry_msg).unwrap();
+
+        let msgs = storage
+            .get_conversation_messages("dtn://f4jxq/chat")
+            .unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert!(msgs.iter().any(|m| m.id == "expired-chat-1"));
+        assert!(msgs.iter().any(|m| m.id == "active-chat-2"));
+        assert!(msgs.iter().any(|m| m.id == "no-expiry-chat-3"));
+
+        let convs = storage.list_conversations().unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].total_messages, 3);
     }
 }
