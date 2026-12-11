@@ -1256,7 +1256,7 @@ mod tests {
         // Allowed via policy.allowed_binaries in system dir
         assert!(
             validate_managed_process_config(
-                &mk("/usr/local/bin/my-custom-modem"),
+                &mk("/usr/bin/my-custom-modem"),
                 &policy,
                 ConfigTrustSource::WebApi
             )
