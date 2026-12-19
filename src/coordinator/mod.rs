@@ -178,26 +178,33 @@ impl ContactCoordinator {
                                         grace_remaining_sec: Some(grace_period.as_secs()),
                                         ..Default::default()
                                     });
-                                    tokio::select! {
-                                        _ = sleep(grace_period) => {}
-                                        cmd = cmd_rx.recv() => {
-                                            match cmd {
-                                                Some(CoordinatorCommand::PauseByUser) => {
-                                                    backoff.reset();
-                                                    let _ = endpoint.end_contact(callsign).await;
-                                                    return WindowStopReason::Paused;
+                                    let grace_deadline = Instant::now() + grace_period;
+                                    loop {
+                                        tokio::select! {
+                                            _ = sleep_until(grace_deadline) => break,
+                                            cmd = cmd_rx.recv() => {
+                                                match cmd {
+                                                    Some(CoordinatorCommand::PauseByUser) => {
+                                                        backoff.reset();
+                                                        let _ = endpoint.end_contact(callsign).await;
+                                                        return WindowStopReason::Paused;
+                                                    }
+                                                    Some(CoordinatorCommand::Disable) => {
+                                                        backoff.reset();
+                                                        let _ = endpoint.end_contact(callsign).await;
+                                                        return WindowStopReason::Disabled;
+                                                    }
+                                                    Some(_) => {}
+                                                    None => {
+                                                        let _ = endpoint.end_contact(callsign).await;
+                                                        return WindowStopReason::Cancelled;
+                                                    }
                                                 }
-                                                Some(CoordinatorCommand::Disable) => {
-                                                    backoff.reset();
-                                                    let _ = endpoint.end_contact(callsign).await;
-                                                    return WindowStopReason::Disabled;
-                                                }
-                                                _ => {}
                                             }
-                                        }
-                                        _ = cancel.cancelled() => {
-                                            let _ = endpoint.end_contact(callsign).await;
-                                            return WindowStopReason::Cancelled;
+                                            _ = cancel.cancelled() => {
+                                                let _ = endpoint.end_contact(callsign).await;
+                                                return WindowStopReason::Cancelled;
+                                            }
                                         }
                                     }
                                 }
@@ -250,27 +257,35 @@ impl ContactCoordinator {
                         return WindowStopReason::Completed;
                     }
                     let wait_until = Instant::now() + delay.min(remaining);
-                    tokio::select! {
-                        _ = sleep_until(wait_until) => {
-                            if Instant::now() >= deadline {
-                                return WindowStopReason::Completed;
-                            }
-                        }
-                        cmd = cmd_rx.recv() => {
-                            match cmd {
-                                Some(CoordinatorCommand::PauseByUser) => {
-                                    backoff.reset();
-                                    return WindowStopReason::Paused;
+                    loop {
+                        tokio::select! {
+                            _ = sleep_until(wait_until) => {
+                                if Instant::now() >= deadline {
+                                    return WindowStopReason::Completed;
                                 }
-                                Some(CoordinatorCommand::Disable) => {
-                                    backoff.reset();
-                                    return WindowStopReason::Disabled;
-                                }
-                                _ => {}
+                                break;
                             }
-                        }
-                        _ = cancel.cancelled() => {
-                            return WindowStopReason::Cancelled;
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    Some(CoordinatorCommand::PauseByUser) => {
+                                        backoff.reset();
+                                        return WindowStopReason::Paused;
+                                    }
+                                    Some(CoordinatorCommand::Disable) => {
+                                        backoff.reset();
+                                        return WindowStopReason::Disabled;
+                                    }
+                                    Some(
+                                        CoordinatorCommand::Resume
+                                        | CoordinatorCommand::Enable
+                                        | CoordinatorCommand::OpenOpportunisticWindow { .. },
+                                    ) => {}
+                                    None => return WindowStopReason::Cancelled,
+                                }
+                            }
+                            _ = cancel.cancelled() => {
+                                return WindowStopReason::Cancelled;
+                            }
                         }
                     }
                 }
@@ -355,6 +370,9 @@ impl ContactCoordinator {
     /// Spawns the coordinator loop in a background task using the given cancellation token.
     pub fn spawn(mut self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            // Keep `cmd_tx` alive inside the task so `cmd_rx` does not immediately close
+            // when the caller does not retain a `control_handle()`.
+            let _cmd_tx_guard = self.cmd_tx;
             info!(
                 "starting ContactCoordinator with {} contact target(s)",
                 self.targets.len()
@@ -717,5 +735,38 @@ mod tests {
 
         cancel.cancel();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn test_window_backoff_without_external_control_handle_or_max_retries() {
+        let ep = MockEndpoint::new(100);
+        let now = OffsetDateTime::now_utc();
+        let target = ContactTarget {
+            callsign: "STATB".to_string(),
+            node_id: None,
+            schedule: ContactSchedule::OneShot {
+                start: Some(now - time::Duration::seconds(1)),
+                end: Some(now + time::Duration::milliseconds(220)),
+            },
+            grace_period: Duration::ZERO,
+            backoff: BackoffConfig::with_bounds(
+                Duration::from_millis(80),
+                Duration::from_millis(200),
+                None,
+            ),
+        };
+        let coord = ContactCoordinator::new(ep.clone(), vec![target]);
+        let cancel = CancellationToken::new();
+        let handle = coord.spawn(cancel.clone());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let attempts = ep.start_calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&attempts),
+            "expected backed-off dial attempts in 1..=4 without control_handle, got {attempts}"
+        );
+
+        cancel.cancel();
+        handle.await.unwrap();
     }
 }
