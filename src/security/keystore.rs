@@ -28,12 +28,12 @@ pub enum Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyPolicy {
-    /// Accept bundle but mark trust badge in UI (Default)
+    /// Accept bundles regardless of verification outcome, logging warnings and marking the trust badge in the UI (Default).
     #[default]
     Warn,
-    /// Reject bundle if signature is invalid
+    /// Fail-closed `AuthStatus::Valid`-only verification: drop bundles with `Invalid`, `MissingKey`, or `Unsigned` status.
     Strict,
-    /// Skip signature verification
+    /// Skip cryptographic signature verification.
     Ignore,
 }
 
