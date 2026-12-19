@@ -1332,7 +1332,7 @@ mod tests {
         let def = MercuryArqHamConfig::default();
         assert_eq!(def.connect_timeout, Some(Duration::from_secs(180)));
         assert_eq!(def.idle_timeout, Some(Duration::from_secs(120)));
-        assert_eq!(def.grace_period, Some(Duration::from_secs(30)));
+        assert_eq!(def.grace_period, Some(Duration::from_secs(60)));
 
         let cfg = ClaConfig {
             name: "mercury-grace".to_string(),

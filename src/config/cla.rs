@@ -381,6 +381,18 @@ fn default_bandwidth() -> u32 {
     2300
 }
 
+fn default_mercury_idle_timeout_opt() -> Option<Duration> {
+    Some(Duration::from_secs(120))
+}
+
+fn default_mercury_grace_period_opt() -> Option<Duration> {
+    Some(Duration::from_secs(60))
+}
+
+fn default_mercury_connect_timeout_opt() -> Option<Duration> {
+    Some(Duration::from_secs(180))
+}
+
 /// Configuration for Mercury Connected ARQ CLA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -394,14 +406,23 @@ pub struct MercuryArqHamConfig {
     /// ARQ bandwidth in Hz (default: 2300).
     pub bandwidth: u32,
     /// Idle disconnect timeout (default: 2min).
-    #[serde(with = "crate::duration::serde_duration_opt", default)]
-    pub idle_timeout: Option<std::time::Duration>,
-    /// Grace period for in-flight bundle drain upon window expiration (default: 30s).
-    #[serde(with = "crate::duration::serde_duration_opt", default)]
-    pub grace_period: Option<std::time::Duration>,
+    #[serde(
+        with = "crate::duration::serde_duration_opt",
+        default = "default_mercury_idle_timeout_opt"
+    )]
+    pub idle_timeout: Option<Duration>,
+    /// Grace period for in-flight bundle drain upon window expiration (default: 60s).
+    #[serde(
+        with = "crate::duration::serde_duration_opt",
+        default = "default_mercury_grace_period_opt"
+    )]
+    pub grace_period: Option<Duration>,
     /// Connect handshake timeout (default: 3min).
-    #[serde(with = "crate::duration::serde_duration_opt", default)]
-    pub connect_timeout: Option<std::time::Duration>,
+    #[serde(
+        with = "crate::duration::serde_duration_opt",
+        default = "default_mercury_connect_timeout_opt"
+    )]
+    pub connect_timeout: Option<Duration>,
     /// Enable Mercury `MONITOR ON` passive RF / beacon listening (default: true).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub monitor_beacons: bool,
@@ -416,9 +437,9 @@ impl Default for MercuryArqHamConfig {
             control_addr: default_mercury_control(),
             data_addr: default_mercury_data(),
             bandwidth: default_bandwidth(),
-            idle_timeout: Some(std::time::Duration::from_secs(120)),
-            grace_period: Some(std::time::Duration::from_secs(30)),
-            connect_timeout: Some(std::time::Duration::from_secs(180)),
+            idle_timeout: default_mercury_idle_timeout_opt(),
+            grace_period: default_mercury_grace_period_opt(),
+            connect_timeout: default_mercury_connect_timeout_opt(),
             monitor_beacons: true,
             peers: Vec::new(),
         }
@@ -478,4 +499,137 @@ pub enum ScheduleConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_retries: Option<u32>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mercury_arq_default_timeouts_match_expected() {
+        let cfg = MercuryArqHamConfig::default();
+        assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(cfg.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(cfg.connect_timeout, Some(Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn mercury_arq_yaml_omitted_timeouts_use_defaults() {
+        let cfg: MercuryArqHamConfig =
+            yaml_serde::from_str("my-callsign: \"F4TEST\"\n").expect("valid mercury YAML");
+        assert_eq!(cfg.my_callsign.as_deref(), Some("F4TEST"));
+        assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(cfg.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(cfg.connect_timeout, Some(Duration::from_secs(180)));
+
+        let empty_cfg: MercuryArqHamConfig =
+            yaml_serde::from_str("{}\n").expect("valid empty mercury YAML");
+        assert_eq!(empty_cfg.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(empty_cfg.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(empty_cfg.connect_timeout, Some(Duration::from_secs(180)));
+
+        let cla_yaml = r#"
+name: "hf-mercury"
+type: "mercury-arq"
+my-callsign: "F4TEST"
+"#;
+        let cla_cfg: ClaConfig = yaml_serde::from_str(cla_yaml).expect("valid mercury ClaConfig");
+        let ClaType::MercuryArq(mercury) = cla_cfg.cla_type else {
+            panic!("expected ClaType::MercuryArq");
+        };
+        assert_eq!(mercury.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(mercury.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(mercury.connect_timeout, Some(Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn mercury_arq_toml_omitted_timeouts_use_defaults() {
+        let cfg: MercuryArqHamConfig =
+            toml::from_str("my-callsign = \"F4TEST\"\n").expect("valid mercury TOML");
+        assert_eq!(cfg.my_callsign.as_deref(), Some("F4TEST"));
+        assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(cfg.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(cfg.connect_timeout, Some(Duration::from_secs(180)));
+
+        let empty_cfg: MercuryArqHamConfig = toml::from_str("").expect("valid empty mercury TOML");
+        assert_eq!(empty_cfg.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(empty_cfg.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(empty_cfg.connect_timeout, Some(Duration::from_secs(180)));
+
+        let cla_toml = r#"
+name = "hf-mercury"
+type = "mercury-arq"
+my-callsign = "F4TEST"
+"#;
+        let cla_cfg: ClaConfig = toml::from_str(cla_toml).expect("valid mercury ClaConfig TOML");
+        let ClaType::MercuryArq(mercury) = cla_cfg.cla_type else {
+            panic!("expected ClaType::MercuryArq");
+        };
+        assert_eq!(mercury.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(mercury.grace_period, Some(Duration::from_secs(60)));
+        assert_eq!(mercury.connect_timeout, Some(Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn mercury_arq_yaml_null_and_custom_timeouts_override_defaults() {
+        let null_yaml = r#"
+idle-timeout: null
+grace-period: null
+connect-timeout: null
+"#;
+        let null_cfg: MercuryArqHamConfig =
+            yaml_serde::from_str(null_yaml).expect("valid null overrides YAML");
+        assert_eq!(null_cfg.idle_timeout, None);
+        assert_eq!(null_cfg.grace_period, None);
+        assert_eq!(null_cfg.connect_timeout, None);
+
+        let cla_null_yaml = r#"
+name: "hf-mercury"
+type: "mercury-arq"
+idle-timeout: null
+grace-period: "15s"
+"#;
+        let cla_cfg: ClaConfig =
+            yaml_serde::from_str(cla_null_yaml).expect("valid partial override ClaConfig YAML");
+        let ClaType::MercuryArq(mercury) = cla_cfg.cla_type else {
+            panic!("expected ClaType::MercuryArq");
+        };
+        assert_eq!(mercury.idle_timeout, None);
+        assert_eq!(mercury.grace_period, Some(Duration::from_secs(15)));
+        assert_eq!(mercury.connect_timeout, Some(Duration::from_secs(180)));
+
+        let custom_yaml = r#"
+idle-timeout: "45s"
+grace-period: "20s"
+connect-timeout: "90s"
+"#;
+        let custom_cfg: MercuryArqHamConfig =
+            yaml_serde::from_str(custom_yaml).expect("valid custom timeouts YAML");
+        assert_eq!(custom_cfg.idle_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(custom_cfg.grace_period, Some(Duration::from_secs(20)));
+        assert_eq!(custom_cfg.connect_timeout, Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn mercury_arq_toml_custom_and_partial_timeouts_override_defaults() {
+        let custom_toml = r#"
+idle-timeout = "45s"
+grace-period = "20s"
+connect-timeout = "90s"
+"#;
+        let custom_cfg: MercuryArqHamConfig =
+            toml::from_str(custom_toml).expect("valid custom timeouts TOML");
+        assert_eq!(custom_cfg.idle_timeout, Some(Duration::from_secs(45)));
+        assert_eq!(custom_cfg.grace_period, Some(Duration::from_secs(20)));
+        assert_eq!(custom_cfg.connect_timeout, Some(Duration::from_secs(90)));
+
+        let partial_toml = r#"
+grace-period = "15s"
+"#;
+        let partial_cfg: MercuryArqHamConfig =
+            toml::from_str(partial_toml).expect("valid partial timeout TOML");
+        assert_eq!(partial_cfg.idle_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(partial_cfg.grace_period, Some(Duration::from_secs(15)));
+        assert_eq!(partial_cfg.connect_timeout, Some(Duration::from_secs(180)));
+    }
 }
