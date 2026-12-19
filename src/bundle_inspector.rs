@@ -84,6 +84,102 @@ const MAX_CBOR_SENML_RECORDS: usize = 4_096;
 const MAX_CBOR_SENML_MAP_ENTRIES: usize = 64;
 /// Maximum nesting depth when skipping unknown/extension CBOR values in a SenML record.
 const MAX_CBOR_SKIP_DEPTH: usize = 8;
+/// Maximum raw bundle file size read into memory for BPSec BIB verification in
+/// [`list_bundles_from_db`] (16 MiB, bounded per ADR 0001).
+pub const MAX_BIB_VERIFY_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+/// Initial buffer pre-allocation cap when reading a bounded bundle file (64 KiB).
+const INITIAL_BOUNDED_READ_CAPACITY: usize = 64 * 1024;
+/// Chunk size used by [`read_reader_bounded`] to stream reads without over-allocating.
+const BOUNDED_READ_CHUNK_BYTES: usize = 8 * 1024;
+
+/// Result of reading a file with an upper byte bound.
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedRead {
+    /// Entire file contents fit within `max_bytes`.
+    Loaded(Vec<u8>),
+    /// File exceeded `max_bytes`, is not a regular file, or memory reservation failed;
+    /// read was aborted without unbounded allocation.
+    Skipped,
+    /// File could not be opened or read due to an I/O error.
+    IoError(std::io::ErrorKind),
+}
+
+/// Reads all bytes from `reader` if its total length is at most `max_bytes`.
+///
+/// Streams in fixed chunks, never grows the output buffer beyond `max_bytes`,
+/// and probes one extra byte at the limit to detect oversized inputs (including
+/// concurrent file growth after `fstat`).
+fn read_reader_bounded<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+    initial_cap: usize,
+) -> BoundedRead {
+    let mut buf = Vec::new();
+    let prealloc = initial_cap
+        .min(max_bytes)
+        .min(INITIAL_BOUNDED_READ_CAPACITY);
+    if prealloc > 0 && buf.try_reserve_exact(prealloc).is_err() {
+        return BoundedRead::Skipped;
+    }
+
+    let mut chunk = [0u8; BOUNDED_READ_CHUNK_BYTES];
+    loop {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            let mut extra = [0u8; 1];
+            match reader.read(&mut extra) {
+                Ok(0) => return BoundedRead::Loaded(buf),
+                Ok(_) => return BoundedRead::Skipped,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return BoundedRead::IoError(e.kind()),
+            }
+        }
+
+        let to_read = chunk.len().min(remaining);
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return BoundedRead::Loaded(buf),
+            Ok(n) => {
+                let Some(slice) = chunk.get(..n).filter(|_| n <= to_read) else {
+                    return BoundedRead::IoError(std::io::ErrorKind::InvalidData);
+                };
+                if buf.capacity().saturating_sub(buf.len()) < n {
+                    let target_cap = buf
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(buf.len().saturating_add(n))
+                        .min(max_bytes);
+                    let needed = target_cap.saturating_sub(buf.len());
+                    if buf.try_reserve_exact(needed).is_err() {
+                        return BoundedRead::Skipped;
+                    }
+                }
+                buf.extend_from_slice(slice);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return BoundedRead::IoError(e.kind()),
+        }
+    }
+}
+
+/// Opens `path`, verifies via `fstat` that it is a regular file within `max_bytes`,
+/// and reads it via [`read_reader_bounded`] so concurrent file growth (TOCTOU)
+/// cannot cause unbounded memory allocation.
+fn read_file_bounded(path: &Path, max_bytes: usize) -> BoundedRead {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return BoundedRead::IoError(e.kind()),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return BoundedRead::IoError(e.kind()),
+    };
+    let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if !meta.is_file() || meta.len() > cap_u64 {
+        return BoundedRead::Skipped;
+    }
+    let initial_cap = usize::try_from(meta.len()).unwrap_or(INITIAL_BOUNDED_READ_CAPACITY);
+    read_reader_bounded(file, max_bytes, initial_cap)
+}
 
 /// Returns `true` if a JSON object carries RFC 8428 SenML indicator fields
 /// (`"bn"`, `"n"`, `"v"`, `"vs"`, or legacy SenML `"e"` on top-level objects).
@@ -681,13 +777,29 @@ pub fn list_bundles_from_db(
                         .map(|s| s.to_string());
                     let verified = if let (Some(name), Some(dir)) = (storage_name, payload_dir) {
                         if let Ok(path) = safe_payload_path(dir, &name) {
-                            if let Ok(raw_bytes) = std::fs::read(&path) {
-                                Some(crate::security::verify_bundle(&raw_bytes, ks))
-                            } else {
-                                None
+                            match read_file_bounded(&path, MAX_BIB_VERIFY_BUNDLE_BYTES) {
+                                BoundedRead::Loaded(raw_bytes) => {
+                                    Some(crate::security::verify_bundle(&raw_bytes, ks))
+                                }
+                                BoundedRead::Skipped => {
+                                    debug!(
+                                        bundle_id = %bpv7_id.to_key(),
+                                        max_bytes = MAX_BIB_VERIFY_BUNDLE_BYTES,
+                                        "Skipping BIB verification for oversized or non-regular bundle file"
+                                    );
+                                    Some(crate::security::AuthStatus::Unsigned)
+                                }
+                                BoundedRead::IoError(kind) => {
+                                    debug!(
+                                        bundle_id = %bpv7_id.to_key(),
+                                        error_kind = ?kind,
+                                        "Skipping BIB verification: bundle payload file unreadable"
+                                    );
+                                    Some(crate::security::AuthStatus::Unsigned)
+                                }
                             }
                         } else {
-                            None
+                            Some(crate::security::AuthStatus::Unsigned)
                         }
                     } else {
                         None
@@ -700,7 +812,8 @@ pub fn list_bundles_from_db(
                             if ks.find_inbound_key(&src).is_none() {
                                 "missing_key".to_string()
                             } else {
-                                "valid".to_string()
+                                // Never report "valid" without cryptographic HMAC verification (ADR 0020).
+                                "unsigned".to_string()
                             }
                         }
                     }
@@ -1581,6 +1694,262 @@ mod tests {
         let conn = open_bundle_db(&db_path)?;
         let fk_enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
         assert_eq!(fk_enabled, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_file_and_reader_bounded_limits() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // Empty file with cap 0 succeeds
+        let empty_path = dir.path().join("empty.bin");
+        std::fs::write(&empty_path, b"")?;
+        assert_eq!(
+            read_file_bounded(&empty_path, 0),
+            BoundedRead::Loaded(Vec::new())
+        );
+
+        // Exact cap boundary succeeds
+        let exact_path = dir.path().join("exact.bin");
+        std::fs::write(&exact_path, b"0123456789abcdef")?;
+        assert_eq!(
+            read_file_bounded(&exact_path, 16),
+            BoundedRead::Loaded(b"0123456789abcdef".to_vec())
+        );
+
+        // One byte over cap is skipped via fstat before reading
+        let over_path = dir.path().join("over.bin");
+        std::fs::write(&over_path, b"0123456789abcdef!")?;
+        assert_eq!(read_file_bounded(&over_path, 16), BoundedRead::Skipped);
+
+        // Directory (non-regular file) is skipped cleanly
+        assert_eq!(read_file_bounded(dir.path(), 16), BoundedRead::Skipped);
+
+        // Missing file reports IoError(NotFound)
+        assert_eq!(
+            read_file_bounded(&dir.path().join("missing.bin"), 16),
+            BoundedRead::IoError(std::io::ErrorKind::NotFound)
+        );
+
+        // Simulated TOCTOU growth: reader delivers more than `max_bytes` despite small `initial_cap`
+        let oversized_stream = vec![0xABu8; 20];
+        assert_eq!(
+            read_reader_bounded(std::io::Cursor::new(&oversized_stream), 16, 4),
+            BoundedRead::Skipped
+        );
+
+        // Reader delivering exact `max_bytes` succeeds without over-allocating beyond `max_bytes`
+        let exact_stream = vec![0xCDu8; 16];
+        match read_reader_bounded(std::io::Cursor::new(&exact_stream), 16, 4) {
+            BoundedRead::Loaded(bytes) => {
+                assert_eq!(bytes, exact_stream);
+                assert!(bytes.capacity() <= 16);
+            }
+            other => anyhow::bail!("expected BoundedRead::Loaded, got {other:?}"),
+        }
+
+        // Multi-chunk growth from initial_cap = 0 (simulating file grown from 0 after fstat)
+        let multi_chunk_cap = BOUNDED_READ_CHUNK_BYTES * 2 + 123;
+        let multi_chunk_exact = vec![0x5Au8; multi_chunk_cap];
+        match read_reader_bounded(std::io::Cursor::new(&multi_chunk_exact), multi_chunk_cap, 0) {
+            BoundedRead::Loaded(bytes) => {
+                assert_eq!(bytes.len(), multi_chunk_cap);
+                assert!(bytes.capacity() <= multi_chunk_cap);
+            }
+            other => anyhow::bail!("expected BoundedRead::Loaded, got {other:?}"),
+        }
+        let multi_chunk_over = vec![0x5Au8; multi_chunk_cap + 1];
+        assert_eq!(
+            read_reader_bounded(std::io::Cursor::new(&multi_chunk_over), multi_chunk_cap, 0),
+            BoundedRead::Skipped
+        );
+
+        // EINTR (ErrorKind::Interrupted) is retried cleanly
+        struct InterruptedOnceReader<'a> {
+            interrupted: bool,
+            inner: std::io::Cursor<&'a [u8]>,
+        }
+        impl std::io::Read for InterruptedOnceReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                self.inner.read(buf)
+            }
+        }
+        let interrupted_reader = InterruptedOnceReader {
+            interrupted: false,
+            inner: std::io::Cursor::new(b"retry-ok"),
+        };
+        assert_eq!(
+            read_reader_bounded(interrupted_reader, 16, 8),
+            BoundedRead::Loaded(b"retry-ok".to_vec())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_bundles_from_db_skips_oversized_bib_verification() -> anyhow::Result<()> {
+        use crate::security::{Direction, DirectionalKeyStore, KeyEntry, sign_bundle_with_key};
+        use hardy_bpv7::builder::Builder;
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use hardy_bpv7::eid::Eid;
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("bundles.db");
+        let payload_dir = dir.path().join("payloads");
+        std::fs::create_dir_all(&payload_dir)?;
+
+        let store = DirectionalKeyStore::empty();
+        let secret = b"test_secret_key_for_bib_32_bytes";
+        store.add_key(
+            Direction::Inbound,
+            "dtn://alpha/*".to_string(),
+            secret.to_vec(),
+            None,
+        )?;
+        let out_key = KeyEntry {
+            id: "k1".to_string(),
+            direction: Direction::Outbound,
+            pattern: "dtn://bravo/*".to_string(),
+            label: None,
+            secret: secret.to_vec(),
+            created_at: "now".to_string(),
+        };
+
+        let src_eid: Eid = "dtn://alpha/app".parse()?;
+        let dst_eid: Eid = "dtn://bravo/app".parse()?;
+
+        // 1. Valid signed bundle within cap
+        let (valid_bundle, valid_unsigned) = Builder::new(src_eid.clone(), dst_eid.clone())
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .with_payload(b"signed payload".to_vec().into())
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build valid bundle: {e}"))?;
+        let valid_signed = sign_bundle_with_key(&valid_bundle, &valid_unsigned, &out_key, None)?;
+        std::fs::write(payload_dir.join("valid.bin"), &valid_signed)?;
+
+        // 2. Tampered signed bundle within cap
+        let (tampered_bundle, tampered_unsigned) = Builder::new(src_eid.clone(), dst_eid.clone())
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .with_payload(b"tamper target".to_vec().into())
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build tampered bundle: {e}"))?;
+        let mut tampered_signed =
+            sign_bundle_with_key(&tampered_bundle, &tampered_unsigned, &out_key, None)?;
+        let pos = tampered_signed
+            .windows(6)
+            .position(|w| w == b"tamper")
+            .ok_or_else(|| anyhow::anyhow!("tamper payload bytes not found"))?;
+        tampered_signed[pos] ^= 0x20;
+        std::fs::write(payload_dir.join("tampered.bin"), &tampered_signed)?;
+
+        // 3. Oversized bundle file exceeding MAX_BIB_VERIFY_BUNDLE_BYTES (sparse file: 0 disk blocks)
+        let (oversized_bundle, _) = Builder::new(src_eid.clone(), dst_eid.clone())
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .with_payload(b"oversized placeholder".to_vec().into())
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build oversized bundle: {e}"))?;
+        let oversized_path = payload_dir.join("oversized.bin");
+        let oversized_file = std::fs::File::create(&oversized_path)?;
+        let oversized_len = u64::try_from(MAX_BIB_VERIFY_BUNDLE_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        oversized_file.set_len(oversized_len)?;
+
+        // 4. Missing/unreadable payload file with a configured inbound key (must not fail open)
+        let (missing_bundle, _) = Builder::new(src_eid, dst_eid)
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .with_payload(b"missing payload".to_vec().into())
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build missing bundle: {e}"))?;
+
+        // Populate SQLite bundles table with all entries marked as carrying a BIB block
+        let conn = open_bundle_db(&db_path)?;
+        conn.execute(
+            "CREATE TABLE bundles (bundle_id BLOB NOT NULL, bundle BLOB, status_code INTEGER)",
+            [],
+        )?;
+
+        let insert_row = |id: &Bpv7Id,
+                          storage_name: &str,
+                          reported_size: u64|
+         -> anyhow::Result<()> {
+            let id_json = serde_json::to_vec(id)?;
+            let meta_json = serde_json::to_vec(&serde_json::json!({
+                "bpv7": {
+                    "primary": {
+                        "destination": "dtn://bravo/app",
+                        "lifetime": 3600
+                    },
+                    "blocks": {
+                        "1": { "block_type": 1, "extent": { "end": reported_size } },
+                        "2": { "block_type": 11, "type": "BlockIntegrity", "extent": { "end": reported_size } }
+                    }
+                },
+                "metadata": {
+                    "storage_name": storage_name
+                }
+            }))?;
+            conn.execute(
+                "INSERT INTO bundles (bundle_id, bundle, status_code) VALUES (?, ?, 1)",
+                params![id_json, meta_json],
+            )?;
+            Ok(())
+        };
+
+        insert_row(
+            &valid_bundle.primary.id,
+            "valid.bin",
+            valid_signed.len() as u64,
+        )?;
+        insert_row(
+            &tampered_bundle.primary.id,
+            "tampered.bin",
+            tampered_signed.len() as u64,
+        )?;
+        insert_row(&oversized_bundle.primary.id, "oversized.bin", oversized_len)?;
+        insert_row(&missing_bundle.primary.id, "missing.bin", 64)?;
+
+        let summaries = list_bundles_from_db(&db_path, Some(&payload_dir), Some(&store))?;
+        assert_eq!(summaries.len(), 4);
+
+        let valid_summary = summaries
+            .iter()
+            .find(|s| s.id == valid_bundle.primary.id.to_key())
+            .ok_or_else(|| anyhow::anyhow!("missing valid bundle summary"))?;
+        assert_eq!(valid_summary.auth_status, "valid");
+
+        let tampered_summary = summaries
+            .iter()
+            .find(|s| s.id == tampered_bundle.primary.id.to_key())
+            .ok_or_else(|| anyhow::anyhow!("missing tampered bundle summary"))?;
+        assert_eq!(tampered_summary.auth_status, "invalid");
+
+        // Oversized bundle must not error, must not be loaded into memory, and must not fail open as "valid"
+        let oversized_summary = summaries
+            .iter()
+            .find(|s| s.id == oversized_bundle.primary.id.to_key())
+            .ok_or_else(|| anyhow::anyhow!("missing oversized bundle summary"))?;
+        assert_eq!(oversized_summary.auth_status, "unsigned");
+
+        // Missing/unreadable bundle file must never fail open as "valid"
+        let missing_summary = summaries
+            .iter()
+            .find(|s| s.id == missing_bundle.primary.id.to_key())
+            .ok_or_else(|| anyhow::anyhow!("missing unreadable bundle summary"))?;
+        assert_eq!(missing_summary.auth_status, "unsigned");
+
+        // Listing without payload_dir must also never fail open as "valid"
+        let no_dir_summaries = list_bundles_from_db(&db_path, None, Some(&store))?;
+        assert_eq!(no_dir_summaries.len(), 4);
+        assert!(no_dir_summaries.iter().all(|s| s.auth_status == "unsigned"));
+
         Ok(())
     }
 }
