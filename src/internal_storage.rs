@@ -147,6 +147,9 @@ pub struct IamUserRecord {
 /// Active web authentication session stored in `iam_sessions`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IamSessionRecord {
+    /// Raw opaque session token when returned from [`InternalStorage::create_iam_session`]
+    /// (for setting the HTTP cookie once); stored domain-separated SHA-256 hex digest
+    /// when loaded from SQLite via [`InternalStorage::get_valid_iam_session`].
     pub session_id: String,
     pub username: String,
     pub role: String,
@@ -1463,10 +1466,20 @@ impl InternalStorage {
         Ok(hash)
     }
 
+    /// Domain separator for IAM session token digests stored in `iam_sessions.session_id`.
+    const IAM_SESSION_HASH_DOMAIN: &'static [u8] = b"dtnpm-iam-session-v1:";
+
     fn generate_random_hex_token(byte_len: usize) -> String {
         let mut buf = vec![0u8; byte_len];
         rand::rngs::OsRng.fill_bytes(&mut buf);
         hex::encode(buf)
+    }
+
+    fn hash_iam_session_token(raw_token: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(Self::IAM_SESSION_HASH_DOMAIN);
+        hasher.update(raw_token.as_bytes());
+        hex::encode(hasher.finalize())
     }
 
     fn dummy_argon2_hash() -> &'static str {
@@ -1624,7 +1637,11 @@ impl InternalStorage {
         Ok(None)
     }
 
-    /// Creates a new CSPRNG-backed opaque session token stored in SQLite.
+    /// Creates a new CSPRNG-backed opaque session token.
+    ///
+    /// Only a domain-separated SHA-256 hex digest is persisted in `iam_sessions.session_id`;
+    /// the raw unhashed token is returned once in `IamSessionRecord.session_id` so the caller
+    /// can issue the HTTP session cookie.
     pub fn create_iam_session(
         &self,
         username: &str,
@@ -1634,7 +1651,8 @@ impl InternalStorage {
         client_ip: Option<&str>,
     ) -> anyhow::Result<IamSessionRecord> {
         let canonical_role = Self::normalize_iam_role(role)?;
-        let session_id = Self::generate_random_hex_token(32);
+        let raw_token = Self::generate_random_hex_token(32);
+        let session_hash = Self::hash_iam_session_token(&raw_token);
         let now_secs = OffsetDateTime::now_utc().unix_timestamp();
         let expires_at = now_secs.saturating_add(ttl_secs.min(i64::MAX as u64) as i64);
 
@@ -1652,7 +1670,7 @@ impl InternalStorage {
             VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?6, ?7)
             "#,
             params![
-                session_id,
+                session_hash,
                 username,
                 canonical_role,
                 now_secs,
@@ -1663,7 +1681,7 @@ impl InternalStorage {
         )?;
 
         Ok(IamSessionRecord {
-            session_id,
+            session_id: raw_token,
             username: username.to_string(),
             role: canonical_role.to_string(),
             created_at: now_secs,
@@ -1674,11 +1692,15 @@ impl InternalStorage {
         })
     }
 
-    /// Looks up a valid, unexpired session and updates `last_seen_at`.
+    /// Looks up a valid, unexpired session by raw cookie token and updates `last_seen_at`.
     pub fn get_valid_iam_session(
         &self,
         session_id: &str,
     ) -> anyhow::Result<Option<IamSessionRecord>> {
+        if session_id.is_empty() {
+            return Ok(None);
+        }
+        let session_hash = Self::hash_iam_session_token(session_id);
         let now_secs = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self
             .conn
@@ -1692,7 +1714,7 @@ impl InternalStorage {
         let mut stmt = conn.prepare(
             "SELECT session_id, username, role, created_at, expires_at, last_seen_at, user_agent, client_ip FROM iam_sessions WHERE session_id = ?1 AND expires_at > ?2",
         )?;
-        let mut rows = stmt.query_map(params![session_id, now_secs], |r| {
+        let mut rows = stmt.query_map(params![session_hash, now_secs], |r| {
             Ok(IamSessionRecord {
                 session_id: r.get(0)?,
                 username: r.get(1)?,
@@ -1713,21 +1735,25 @@ impl InternalStorage {
 
         let _ = conn.execute(
             "UPDATE iam_sessions SET last_seen_at = ?1 WHERE session_id = ?2",
-            params![now_secs, session.session_id],
+            params![now_secs, session_hash],
         );
         session.last_seen_at = now_secs;
         Ok(Some(session))
     }
 
-    /// Deletes a session on explicit logout.
+    /// Deletes a session on explicit logout by raw cookie token.
     pub fn delete_iam_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        let session_hash = Self::hash_iam_session_token(session_id);
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
         let affected = conn.execute(
             "DELETE FROM iam_sessions WHERE session_id = ?1",
-            params![session_id],
+            params![session_hash],
         )?;
         Ok(affected > 0)
     }
@@ -2746,6 +2772,111 @@ mod tests {
         );
         assert!(storage.revoke_iam_api_token(&tok_rec.id).unwrap());
         assert!(storage.verify_iam_api_token(&raw_tok).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_iam_session_tokens_are_hashed_before_sqlite_storage() -> anyhow::Result<()> {
+        let storage = InternalStorage::new_in_memory()?;
+        storage.upsert_iam_user("f4jxq", "SecretRadio!42", "Admin")?;
+
+        let created = storage.create_iam_session(
+            "f4jxq",
+            "Admin",
+            3600,
+            Some("TestUA"),
+            Some("127.0.0.1"),
+        )?;
+        let raw_token = &created.session_id;
+        assert_eq!(raw_token.len(), 64);
+
+        let expected_hash = hex::encode(Sha256::digest(
+            format!("dtnpm-iam-session-v1:{raw_token}").as_bytes(),
+        ));
+        let plain_sha256 = hex::encode(Sha256::digest(raw_token.as_bytes()));
+        assert_eq!(
+            InternalStorage::hash_iam_session_token(raw_token),
+            expected_hash
+        );
+        assert_ne!(expected_hash, *raw_token);
+        assert_ne!(expected_hash, plain_sha256);
+
+        // Verify the value persisted in SQLite is the domain-separated digest, not the raw token.
+        let stored_session_id: String = {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            let stored: String = conn.query_row(
+                "SELECT session_id FROM iam_sessions WHERE username = ?1",
+                params!["f4jxq"],
+                |r| r.get(0),
+            )?;
+            // Backdate last_seen_at so we can confirm get_valid_iam_session touches the hashed row.
+            conn.execute(
+                "UPDATE iam_sessions SET last_seen_at = 1 WHERE session_id = ?1",
+                params![&stored],
+            )?;
+            stored
+        };
+        assert_ne!(stored_session_id, *raw_token);
+        assert_eq!(stored_session_id, expected_hash);
+
+        // Lookup succeeds with the raw token and returns the stored hash (not re-exposing raw token).
+        let fetched = storage
+            .get_valid_iam_session(raw_token)?
+            .ok_or_else(|| anyhow::anyhow!("Expected valid session for raw token"))?;
+        assert_eq!(fetched.username, "f4jxq");
+        assert_eq!(fetched.role, "Admin");
+        assert_eq!(fetched.session_id, expected_hash);
+        assert_ne!(fetched.session_id, *raw_token);
+        assert!(fetched.last_seen_at >= created.created_at);
+
+        // Confirm last_seen_at was actually updated in SQLite.
+        let persisted_last_seen: i64 = {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            conn.query_row(
+                "SELECT last_seen_at FROM iam_sessions WHERE session_id = ?1",
+                params![&stored_session_id],
+                |r| r.get(0),
+            )?
+        };
+        assert!(persisted_last_seen >= created.created_at);
+
+        // Presenting the stored hash directly or an empty string must NOT authenticate.
+        assert!(storage.get_valid_iam_session(&stored_session_id)?.is_none());
+        assert!(storage.get_valid_iam_session("")?.is_none());
+
+        // Attempting to delete using the stored hash directly or empty string must NOT delete the row.
+        assert!(!storage.delete_iam_session(&stored_session_id)?);
+        assert!(!storage.delete_iam_session("")?);
+        assert!(storage.get_valid_iam_session(raw_token)?.is_some());
+
+        // Deleting with the raw token removes the persisted row cleanly.
+        assert!(storage.delete_iam_session(raw_token)?);
+        assert!(!storage.delete_iam_session(raw_token)?);
+        assert!(storage.get_valid_iam_session(raw_token)?.is_none());
+
+        let remaining_rows: i64 = {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            conn.query_row("SELECT COUNT(*) FROM iam_sessions", [], |r| r.get(0))?
+        };
+        assert_eq!(remaining_rows, 0);
+
+        // Expired session cannot be looked up even with the raw token.
+        let expired = storage.create_iam_session("f4jxq", "Admin", 0, None, None)?;
+        assert!(
+            storage
+                .get_valid_iam_session(&expired.session_id)?
+                .is_none()
+        );
+
+        Ok(())
     }
 
     #[test]
