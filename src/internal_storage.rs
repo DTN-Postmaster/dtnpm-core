@@ -634,6 +634,7 @@ impl InternalStorage {
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS chat_conversations (
                 peer TEXT PRIMARY KEY,
@@ -707,6 +708,7 @@ impl InternalStorage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_iam_sessions_expires ON iam_sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_iam_sessions_username ON iam_sessions(username);
 
             CREATE TABLE IF NOT EXISTS iam_api_tokens (
                 id TEXT PRIMARY KEY,
@@ -3239,5 +3241,134 @@ mod tests {
         let convs = storage.list_conversations().unwrap();
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].total_messages, 3);
+    }
+
+    #[test]
+    fn test_foreign_keys_enabled_and_iam_session_cascade() -> anyhow::Result<()> {
+        let query_fk_enabled = |storage: &InternalStorage| -> anyhow::Result<i64> {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            let enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            Ok(enabled)
+        };
+
+        // 1. Both in-memory and disk connections (including reopen) must enable foreign keys.
+        let storage = InternalStorage::new_in_memory()?;
+        assert_eq!(query_fk_enabled(&storage)?, 1);
+
+        let tmp = tempfile::tempdir()?;
+        let disk_storage = InternalStorage::new_disk(tmp.path())?;
+        assert_eq!(query_fk_enabled(&disk_storage)?, 1);
+        drop(disk_storage);
+        let reopened_disk = InternalStorage::new_disk(tmp.path())?;
+        assert_eq!(query_fk_enabled(&reopened_disk)?, 1);
+
+        // 2. Inserting an iam_sessions row for a non-existent user must fail with an FK violation.
+        let orphan_err = match storage.create_iam_session(
+            "nonexistent_callsign",
+            "Operator",
+            3600,
+            Some("TestUA"),
+            Some("127.0.0.1"),
+        ) {
+            Ok(_) => anyhow::bail!("Expected FK violation when inserting orphan iam_sessions row"),
+            Err(e) => e,
+        };
+        let sqlite_err = orphan_err
+            .downcast_ref::<rusqlite::Error>()
+            .ok_or_else(|| {
+                anyhow::anyhow!("Expected rusqlite::Error for FK violation, got: {orphan_err:#}")
+            })?;
+        match sqlite_err {
+            rusqlite::Error::SqliteFailure(err, _) => {
+                assert_eq!(err.code, rusqlite::ErrorCode::ConstraintViolation);
+                assert_eq!(
+                    err.extended_code,
+                    rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+                );
+            }
+            other => anyhow::bail!("Expected SqliteFailure FK constraint error, got: {other:?}"),
+        }
+
+        // 3. Deleting an iam_users row must cascade-delete its iam_sessions rows without affecting other users.
+        storage.upsert_iam_user("f4jxq", "SecretRadio!42", "Admin")?;
+        storage.upsert_iam_user("f4other", "OtherSecret!99", "Operator")?;
+
+        let sess_a1 = storage.create_iam_session("f4jxq", "Admin", 3600, None, None)?;
+        let sess_a2 = storage.create_iam_session("f4jxq", "Admin", 3600, None, None)?;
+        let sess_b1 = storage.create_iam_session("f4other", "Operator", 3600, None, None)?;
+
+        assert!(
+            storage
+                .get_valid_iam_session(&sess_a1.session_id)?
+                .is_some()
+        );
+        assert!(
+            storage
+                .get_valid_iam_session(&sess_a2.session_id)?
+                .is_some()
+        );
+        assert!(
+            storage
+                .get_valid_iam_session(&sess_b1.session_id)?
+                .is_some()
+        );
+
+        let deleted_users = {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            conn.execute(
+                "DELETE FROM iam_users WHERE username = ?1",
+                params!["f4jxq"],
+            )?
+        };
+        assert_eq!(deleted_users, 1);
+
+        assert!(
+            storage
+                .get_valid_iam_session(&sess_a1.session_id)?
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_valid_iam_session(&sess_a2.session_id)?
+                .is_none()
+        );
+        assert!(
+            storage
+                .get_valid_iam_session(&sess_b1.session_id)?
+                .is_some()
+        );
+
+        let (deleted_user_sessions, remaining_sessions): (i64, i64) = {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            let for_deleted: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM iam_sessions WHERE username = ?1",
+                params!["f4jxq"],
+                |r| r.get(0),
+            )?;
+            let total: i64 =
+                conn.query_row("SELECT COUNT(*) FROM iam_sessions", [], |r| r.get(0))?;
+            (for_deleted, total)
+        };
+        assert_eq!(deleted_user_sessions, 0);
+        assert_eq!(remaining_sessions, 1);
+
+        // Upserting an existing user uses ON CONFLICT DO UPDATE (not REPLACE) and preserves active sessions.
+        storage.upsert_iam_user("f4other", "RotatedSecret!88", "Operator")?;
+        assert!(
+            storage
+                .get_valid_iam_session(&sess_b1.session_id)?
+                .is_some()
+        );
+
+        Ok(())
     }
 }

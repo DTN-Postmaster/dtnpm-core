@@ -221,6 +221,8 @@ impl HeardStore {
     ) -> anyhow::Result<Self> {
         let _ = conn.busy_timeout(Duration::from_secs(5));
         let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .context("Failed to enable SQLite foreign keys for HeardStore")?;
         conn.execute_batch(HEARD_SCHEMA_SQL)
             .context("Failed to initialize atlas_heard schema")?;
         Ok(Self {
@@ -725,5 +727,26 @@ mod tests {
         assert!(row.snr_db.is_none());
         assert!(row.lat.is_none());
         assert!(row.beacon_meta.len() <= MAX_BEACON_META_KEYS);
+    }
+
+    #[test]
+    fn test_foreign_keys_enabled_on_open() -> anyhow::Result<()> {
+        let query_fk = |store: &HeardStore| -> anyhow::Result<i64> {
+            let conn = store
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            let enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            Ok(enabled)
+        };
+
+        let mem_store = HeardStore::open_in_memory(16, 3600)?;
+        assert_eq!(query_fk(&mem_store)?, 1);
+
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("heard.db");
+        let disk_store = HeardStore::open(&db_path, 16, 3600)?;
+        assert_eq!(query_fk(&disk_store)?, 1);
+        Ok(())
     }
 }

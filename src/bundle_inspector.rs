@@ -298,6 +298,13 @@ pub fn format_hex_dump(data: &[u8]) -> String {
     out
 }
 
+/// Opens a SQLite bundle metadata database with foreign-key enforcement enabled.
+fn open_bundle_db(db_path: &Path) -> anyhow::Result<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(conn)
+}
+
 /// Lists all stored bundles from the SQLite metadata database.
 pub fn list_bundles_from_db(
     db_path: &Path,
@@ -308,7 +315,7 @@ pub fn list_bundles_from_db(
         return Ok(Vec::new());
     }
 
-    let conn = Connection::open(db_path)?;
+    let conn = open_bundle_db(db_path)?;
     let mut stmt =
         conn.prepare("SELECT bundle_id, bundle, status_code FROM bundles ORDER BY rowid DESC")?;
 
@@ -469,7 +476,7 @@ pub fn lookup_bundle_storage_info(
         return Ok(None);
     }
 
-    let conn = Connection::open(db_path)?;
+    let conn = open_bundle_db(db_path)?;
     let mut stmt = conn.prepare("SELECT bundle_id, bundle FROM bundles ORDER BY rowid DESC")?;
 
     let rows = stmt.query_map([], |row| {
@@ -510,7 +517,7 @@ pub fn delete_bundle_db_record(db_path: &Path, id_bytes: &[u8]) -> anyhow::Resul
     if !db_path.exists() {
         return Ok(false);
     }
-    let conn = Connection::open(db_path)?;
+    let conn = open_bundle_db(db_path)?;
     let deleted = conn.execute("DELETE FROM bundles WHERE bundle_id = ?", params![id_bytes])?;
     Ok(deleted > 0)
 }
@@ -925,5 +932,15 @@ mod tests {
         let payload_dir = dir.path().join("payloads");
         let res = get_bundle_payload_location(&db_path, &payload_dir, "non-existent-key").await;
         assert!(res.unwrap().is_none());
+    }
+
+    #[test]
+    fn test_open_bundle_db_enables_foreign_keys() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("bundles.db");
+        let conn = open_bundle_db(&db_path)?;
+        let fk_enabled: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert_eq!(fk_enabled, 1);
+        Ok(())
     }
 }
