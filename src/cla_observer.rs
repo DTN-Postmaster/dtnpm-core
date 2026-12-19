@@ -2,8 +2,8 @@
 //! discovery (`add_peer` / `remove_peer`) without modifying Hardy BPA.
 
 use core::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use hardy_bpa::async_trait;
 use hardy_bpa::cla::{Acceptance, Cla, ClaAddress, ForwardBundleResult, Result as ClaResult, Sink};
@@ -42,6 +42,7 @@ pub struct ClaLifecycleGate {
     sink: RwLock<Option<Arc<dyn Sink>>>,
     active_peers: Mutex<Vec<ClaAddress>>,
     known_peers: Mutex<Vec<(ClaAddress, Vec<NodeId>)>>,
+    observer: std::sync::RwLock<Option<Weak<dyn PeerObserver>>>,
 }
 
 impl ClaLifecycleGate {
@@ -53,6 +54,7 @@ impl ClaLifecycleGate {
             sink: RwLock::new(None),
             active_peers: Mutex::new(Vec::new()),
             known_peers: Mutex::new(Vec::new()),
+            observer: std::sync::RwLock::new(None),
         })
     }
 
@@ -64,7 +66,25 @@ impl ClaLifecycleGate {
             sink: RwLock::new(None),
             active_peers: Mutex::new(Vec::new()),
             known_peers: Mutex::new(Vec::new()),
+            observer: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Associates a weak reference to the CLA's [`PeerObserver`] so live metadata updates
+    /// (such as APRS alias edits under `SESSION_ACTIVE_LOCK`) can re-notify
+    /// [`PeerObserver::on_cla_registered`] without introducing an `Arc` reference cycle.
+    pub fn attach_observer(&self, observer: Weak<dyn PeerObserver>) {
+        *self.observer.write().unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    /// Upgrades and returns the attached [`PeerObserver`], if one is registered and still alive.
+    #[must_use]
+    pub fn observer(&self) -> Option<Arc<dyn PeerObserver>> {
+        self.observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     /// Returns `true` when the CLA is silenced (`DISABLED` or `PAUSED_BY_USER`).
@@ -195,6 +215,7 @@ impl ObservedCla {
     ) -> Arc<dyn Cla> {
         let cla_name = cla_name.into();
         let cla_type = cla_type.into();
+        gate.attach_observer(Arc::downgrade(&observer));
         observer.on_cla_registered(&cla_name, &cla_type, &aliases);
         Arc::new(Self {
             cla_name,
@@ -586,5 +607,51 @@ mod tests {
         gate.unsilence_and_restore_peers().await;
         assert!(!gate.is_silenced());
         assert_eq!(gate.active_peers.lock().await.as_slice(), &[addr]);
+    }
+
+    #[test]
+    fn lifecycle_gate_holds_weak_observer_without_cycle() {
+        struct NoopCla;
+        #[async_trait]
+        impl Cla for NoopCla {
+            async fn on_register(
+                &self,
+                _sink: Box<dyn Sink>,
+                _node_ids: &[NodeId],
+                _max_bundle_size: Option<NonZeroU64>,
+            ) {
+            }
+            async fn on_unregister(&self) {}
+            async fn forward(
+                &self,
+                _lane: Option<u32>,
+                _cla_addr: &ClaAddress,
+                _bundle_id: &Id,
+                _total_len: u64,
+                _stream: &mut dyn Receiver<Segment>,
+            ) -> ClaResult<ForwardBundleResult> {
+                Ok(ForwardBundleResult::NoNeighbour)
+            }
+        }
+
+        let gate = ClaLifecycleGate::new();
+        assert!(gate.observer().is_none());
+
+        let observer: Arc<dyn PeerObserver> = Arc::new(CountingObserver {
+            peer_up_calls: AtomicUsize::new(0),
+            transfer_completed_calls: AtomicUsize::new(0),
+        });
+        let wrapped = ObservedCla::wrap_with_gate(
+            "merc-1",
+            "mercury-arq",
+            vec!["VHF".to_string()],
+            Arc::new(NoopCla),
+            observer,
+            gate.clone(),
+        );
+
+        assert!(gate.observer().is_some());
+        drop(wrapped);
+        assert!(gate.observer().is_none());
     }
 }

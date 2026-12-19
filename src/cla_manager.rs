@@ -126,39 +126,17 @@ impl ManagedClaEntry {
         };
 
         let mut peers = HashMap::new();
-        match &config.cla_type {
-            crate::config::cla::ClaType::MercuryArq(m) => {
-                for p in &m.peers {
-                    peers.insert(
-                        p.callsign.clone(),
-                        ManagedPeerEntry {
-                            id: p.callsign.clone(),
-                            enabled: p.enabled,
-                            paused_by_user: false,
-                            status: PeerConnectionStatus::Disconnected,
-                            last_attempt_at: None,
-                        },
-                    );
-                }
-            }
-            crate::config::cla::ClaType::TcpClv4(t) => {
-                if let Some(ref list) = t.peers {
-                    for addr in list {
-                        let enabled = !t.disabled_peers.iter().any(|d| d == addr);
-                        peers.insert(
-                            addr.clone(),
-                            ManagedPeerEntry {
-                                id: addr.clone(),
-                                enabled,
-                                paused_by_user: false,
-                                status: PeerConnectionStatus::Disconnected,
-                                last_attempt_at: None,
-                            },
-                        );
-                    }
-                }
-            }
-            _ => {}
+        for (id, enabled) in configured_peers_from_cla_type(&config.cla_type) {
+            peers.insert(
+                id.clone(),
+                ManagedPeerEntry {
+                    id,
+                    enabled,
+                    paused_by_user: false,
+                    status: PeerConnectionStatus::Disconnected,
+                    last_attempt_at: None,
+                },
+            );
         }
 
         Self {
@@ -218,6 +196,7 @@ pub struct ClaManager {
     local_trusted_processes: Arc<RwLock<HashSet<TrustedProcessKey>>>,
     cat_supervisors: Arc<RwLock<HashMap<SocketAddr, SharedCatSupervisorEntry>>>,
     tcp_dial_locks: Arc<RwLock<HashMap<SocketAddr, Arc<tokio::sync::Mutex<()>>>>>,
+    peer_observer: Arc<RwLock<Option<Arc<dyn crate::cla_observer::PeerObserver>>>>,
 }
 
 /// Read-only CLA peer summary used by [`crate::atlas::AtlasDirectory`].
@@ -292,6 +271,17 @@ impl ClaManager {
         *self.engine_factory.write().await = factory;
         self.initialized
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Registers a [`crate::cla_observer::PeerObserver`] notified on live CLA metadata updates
+    /// (such as APRS alias edits under `SESSION_ACTIVE_LOCK`).
+    pub async fn set_peer_observer(&self, observer: Arc<dyn crate::cla_observer::PeerObserver>) {
+        *self.peer_observer.write().await = Some(observer);
+    }
+
+    /// Returns the registered manager-level [`crate::cla_observer::PeerObserver`], if any.
+    pub async fn peer_observer(&self) -> Option<Arc<dyn crate::cla_observer::PeerObserver>> {
+        self.peer_observer.read().await.clone()
     }
 
     /// Sets the host-only process policy used when spawning or validating managed subprocesses.
@@ -1393,8 +1383,11 @@ impl ClaManager {
                     .get(&name)
                     .ok_or_else(|| (404, format!("CLA '{name}' not found")))?;
                 if existing.state.is_config_network_locked() {
-                    let mut old_norm = serde_json::to_value(&existing.config).unwrap_or_default();
-                    let mut new_norm = serde_json::to_value(&cfg).unwrap_or_default();
+                    let mut old_norm = serde_json::to_value(&existing.config).map_err(|e| {
+                        (500, format!("Failed to serialize existing CLA config: {e}"))
+                    })?;
+                    let mut new_norm = serde_json::to_value(&cfg)
+                        .map_err(|e| (400, format!("Failed to serialize CLA config: {e}")))?;
                     if let (Some(o), Some(n)) = (old_norm.as_object_mut(), new_norm.as_object_mut())
                     {
                         o.remove("aliases");
@@ -1403,6 +1396,8 @@ impl ClaManager {
                         n.remove("peers");
                         o.remove("advertise");
                         n.remove("advertise");
+                        o.remove("disabled-peers");
+                        n.remove("disabled-peers");
                     }
                     if old_norm != new_norm {
                         return Err((
@@ -1416,52 +1411,106 @@ impl ClaManager {
         }
 
         if only_aliases_or_peers {
-            {
-                let mut guard = self.managed_clas.write().await;
-                if let Some(existing) = guard.get_mut(&name) {
-                    existing.config.aliases = cfg.aliases;
-                    existing.config.advertise = cfg.advertise;
-                    match (&mut existing.config.cla_type, &cfg.cla_type) {
-                        (
-                            crate::config::cla::ClaType::MercuryArq(old_m),
-                            crate::config::cla::ClaType::MercuryArq(new_m),
-                        ) => {
-                            old_m.peers = new_m.peers.clone();
-                        }
-                        (
-                            crate::config::cla::ClaType::TcpClv4(old_t),
-                            crate::config::cla::ClaType::TcpClv4(new_t),
-                        ) => {
-                            old_t.peers = new_t.peers.clone();
-                        }
-                        (
-                            crate::config::cla::ClaType::Other {
-                                config: old_cfg, ..
-                            },
-                            crate::config::cla::ClaType::Other {
-                                config: new_cfg, ..
-                            },
-                        ) => {
-                            if let (Some(o_obj), Some(n_obj)) =
-                                (old_cfg.as_object_mut(), new_cfg.as_object())
-                            {
-                                match n_obj.get("peers") {
-                                    Some(p) => {
-                                        o_obj.insert("peers".to_string(), p.clone());
-                                    }
-                                    None => {
-                                        o_obj.remove("peers");
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
+            let (updated_config, clas_to_persist) = if persist {
+                let order = self.cla_order.read().await;
+                let guard = self.managed_clas.read().await;
+                let existing = guard
+                    .get(&name)
+                    .ok_or_else(|| (404, format!("CLA '{name}' not found")))?;
+                let updated = Self::apply_live_aliases_and_peers(&existing.config, &cfg);
+                let mut list = Vec::with_capacity(guard.len());
+                let mut included_target = false;
+                for n in order.iter() {
+                    if n == &name {
+                        list.push(updated.clone());
+                        included_target = true;
+                    } else if let Some(entry) = guard.get(n) {
+                        list.push(entry.config.clone());
                     }
                 }
+                if !included_target {
+                    list.push(updated.clone());
+                }
+                (updated, Some(list))
+            } else {
+                let guard = self.managed_clas.read().await;
+                let existing = guard
+                    .get(&name)
+                    .ok_or_else(|| (404, format!("CLA '{name}' not found")))?;
+                (
+                    Self::apply_live_aliases_and_peers(&existing.config, &cfg),
+                    None,
+                )
+            };
+
+            // Persist-first (ADR 0026): abort without mutating runtime state or notifying observers on I/O failure.
+            if let Some(clas) = clas_to_persist {
+                self.persist_clas_if_configured(clas)
+                    .await
+                    .map_err(|e| (500, e))?;
             }
-            if persist {
-                self.persist_if_configured().await.map_err(|e| (500, e))?;
+
+            let (
+                cla_type_name,
+                effective_aliases,
+                gate_observer,
+                removed_peers,
+                newly_disabled_peers,
+            ) = {
+                let mut guard = self.managed_clas.write().await;
+                let existing = guard
+                    .get_mut(&name)
+                    .ok_or_else(|| (404, format!("CLA '{name}' not found")))?;
+
+                let existing_peers = std::mem::take(&mut existing.peers);
+                let sync = sync_peers_for_live_edit(
+                    &existing.config.cla_type,
+                    &updated_config.cla_type,
+                    existing_peers,
+                    existing.active_peer.as_deref(),
+                );
+
+                existing.config = updated_config;
+                existing.peers = sync.peers;
+
+                let cla_type_name = existing.config.cla_type.type_name().to_string();
+                let effective_aliases = existing.config.effective_aliases();
+                let gate_observer = existing.lifecycle_gate.as_ref().and_then(|g| g.observer());
+
+                (
+                    cla_type_name,
+                    effective_aliases,
+                    gate_observer,
+                    sync.removed_peers,
+                    sync.newly_disabled_peers,
+                )
+            };
+
+            // Perform async peer teardown and manager-table cleanup outside the managed_clas lock.
+            for (peer_key, should_disconnect) in newly_disabled_peers {
+                if should_disconnect {
+                    self.disconnect_peer_session(&name, &peer_key).await;
+                }
+                self.set_status_by_key(&peer_key, PeerConnectionStatus::Disconnected)
+                    .await;
             }
+            self.cleanup_removed_peers(&name, removed_peers).await;
+
+            // Notify registered PeerObserver(s) outside locks so RegoRoutingEngine immediately
+            // picks up updated cla_aliases without restarting the CLA.
+            let manager_observer = self.peer_observer.read().await.clone();
+            if let Some(ref obs) = gate_observer {
+                obs.on_cla_registered(&name, &cla_type_name, &effective_aliases);
+            }
+            if let Some(ref obs) = manager_observer {
+                let already_notified = gate_observer
+                    .as_ref()
+                    .is_some_and(|g| std::ptr::addr_eq(Arc::as_ptr(g), Arc::as_ptr(obs)));
+                if !already_notified {
+                    obs.on_cla_registered(&name, &cla_type_name, &effective_aliases);
+                }
+            }
+
             return Ok(());
         }
 
@@ -1604,13 +1653,146 @@ impl ClaManager {
         }
     }
 
+    fn apply_live_aliases_and_peers(existing: &ClaConfig, incoming: &ClaConfig) -> ClaConfig {
+        let mut updated = existing.clone();
+        updated.aliases = incoming.aliases.clone();
+        updated.advertise = incoming.advertise;
+        match (&mut updated.cla_type, &incoming.cla_type) {
+            (
+                crate::config::cla::ClaType::MercuryArq(old_m),
+                crate::config::cla::ClaType::MercuryArq(new_m),
+            ) => {
+                old_m.peers = new_m.peers.clone();
+            }
+            (
+                crate::config::cla::ClaType::TcpClv4(old_t),
+                crate::config::cla::ClaType::TcpClv4(new_t),
+            ) => {
+                old_t.peers = new_t.peers.clone();
+                old_t.disabled_peers = new_t
+                    .disabled_peers
+                    .iter()
+                    .filter(|d| {
+                        old_t
+                            .peers
+                            .as_ref()
+                            .is_some_and(|list| list.iter().any(|p| p.eq_ignore_ascii_case(d)))
+                    })
+                    .cloned()
+                    .collect();
+            }
+            (
+                crate::config::cla::ClaType::Other {
+                    config: old_cfg, ..
+                },
+                crate::config::cla::ClaType::Other {
+                    config: new_cfg, ..
+                },
+            ) => {
+                if let (Some(o_obj), Some(n_obj)) = (old_cfg.as_object_mut(), new_cfg.as_object()) {
+                    match n_obj.get("peers") {
+                        Some(p) => {
+                            o_obj.insert("peers".to_string(), p.clone());
+                        }
+                        None => {
+                            o_obj.remove("peers");
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        updated
+    }
+
+    async fn cleanup_removed_peers(&self, cla_name: &str, removed_peers: Vec<(String, bool)>) {
+        if removed_peers.is_empty() {
+            return;
+        }
+        for (key, should_disconnect) in &removed_peers {
+            if *should_disconnect {
+                self.disconnect_peer_session(cla_name, key).await;
+            }
+        }
+        let (still_referenced, still_referenced_addrs): (HashSet<String>, HashSet<SocketAddr>) = {
+            let guard = self.managed_clas.read().await;
+            let mut names = HashSet::new();
+            let mut addrs = HashSet::new();
+            for entry in guard.values() {
+                for key in entry.peers.keys() {
+                    names.insert(key.to_ascii_lowercase());
+                    if let Ok(addr) = key.parse::<SocketAddr>() {
+                        addrs.insert(addr);
+                    }
+                }
+            }
+            (names, addrs)
+        };
+        let orphan_keys: Vec<String> = removed_peers
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| {
+                !still_referenced.contains(&k.to_ascii_lowercase())
+                    && k.parse::<SocketAddr>()
+                        .ok()
+                        .is_none_or(|a| !still_referenced_addrs.contains(&a))
+            })
+            .collect();
+        if orphan_keys.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.contact_peers.write().await;
+            guard.retain(|p| {
+                !orphan_keys
+                    .iter()
+                    .any(|k| p.callsign.eq_ignore_ascii_case(k))
+            });
+        }
+        let orphan_addrs: HashSet<SocketAddr> = orphan_keys
+            .iter()
+            .filter_map(|k| k.parse::<SocketAddr>().ok())
+            .filter(|a| !still_referenced_addrs.contains(a))
+            .collect();
+        if !orphan_addrs.is_empty() {
+            {
+                let mut guard = self.tcp_peers.write().await;
+                guard.retain(|(_, addr)| !orphan_addrs.contains(addr));
+            }
+            {
+                let mut locks = self.tcp_dial_locks.write().await;
+                locks.retain(|addr, _| !orphan_addrs.contains(addr));
+            }
+        }
+        {
+            let mut st = self.statuses.write().await;
+            st.retain(|k, _| {
+                !orphan_keys.iter().any(|ok| k.eq_ignore_ascii_case(ok))
+                    && k.parse::<SocketAddr>()
+                        .ok()
+                        .is_none_or(|a| !orphan_addrs.contains(&a))
+            });
+        }
+    }
+
     async fn persist_if_configured(&self) -> Result<(), String> {
         let _persist_guard = self.persist_lock.lock().await;
-        let path_opt = self.config_path.read().await.clone();
-        let Some(path) = path_opt else {
+        let Some(path) = self.config_path.read().await.clone() else {
             return Ok(());
         };
         let clas = self.current_clas_config().await;
+        Self::write_clas_atomic(path, clas).await
+    }
+
+    async fn persist_clas_if_configured(&self, clas: Vec<ClaConfig>) -> Result<(), String> {
+        let _persist_guard = self.persist_lock.lock().await;
+        let Some(path) = self.config_path.read().await.clone() else {
+            return Ok(());
+        };
+        Self::write_clas_atomic(path, clas).await
+    }
+
+    async fn write_clas_atomic(path: PathBuf, clas: Vec<ClaConfig>) -> Result<(), String> {
         let _write_guard = crate::config::HamConfig::config_write_lock().lock().await;
         tokio::task::spawn_blocking(move || {
             crate::config::HamConfig::persist_clas_atomic(&path, &clas)
@@ -2044,6 +2226,119 @@ impl ClaManager {
             }
         }
         out
+    }
+}
+
+fn configured_peers_from_cla_type(cla_type: &crate::config::cla::ClaType) -> Vec<(String, bool)> {
+    match cla_type {
+        crate::config::cla::ClaType::MercuryArq(m) => m
+            .peers
+            .iter()
+            .map(|p| (p.callsign.clone(), p.enabled))
+            .collect(),
+        crate::config::cla::ClaType::TcpClv4(t) => t
+            .peers
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|addr| {
+                        let enabled = !t
+                            .disabled_peers
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(addr));
+                        (addr.clone(), enabled)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        crate::config::cla::ClaType::Other { .. } => Vec::new(),
+    }
+}
+
+struct LivePeerSyncResult {
+    peers: HashMap<String, ManagedPeerEntry>,
+    removed_peers: Vec<(String, bool)>,
+    newly_disabled_peers: Vec<(String, bool)>,
+}
+
+fn should_disconnect_peer(
+    active_peer: Option<&str>,
+    peer_key: &str,
+    status: PeerConnectionStatus,
+) -> bool {
+    match active_peer {
+        Some(active) => active.eq_ignore_ascii_case(peer_key),
+        None => status != PeerConnectionStatus::Disconnected,
+    }
+}
+
+fn sync_peers_for_live_edit(
+    old_cla_type: &crate::config::cla::ClaType,
+    new_cla_type: &crate::config::cla::ClaType,
+    mut remaining_old: HashMap<String, ManagedPeerEntry>,
+    active_peer: Option<&str>,
+) -> LivePeerSyncResult {
+    let old_cfg_peers = configured_peers_from_cla_type(old_cla_type);
+    let new_cfg_peers = configured_peers_from_cla_type(new_cla_type);
+    let mut seen_new = HashSet::with_capacity(new_cfg_peers.len());
+    let mut synced = HashMap::with_capacity(new_cfg_peers.len());
+    let mut newly_disabled_peers = Vec::new();
+
+    for (peer_id, new_cfg_enabled) in new_cfg_peers {
+        if !seen_new.insert(peer_id.to_ascii_lowercase()) {
+            continue;
+        }
+        let old_key = remaining_old
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&peer_id))
+            .cloned();
+        if let Some(old_k) = old_key
+            && let Some(mut prev) = remaining_old.remove(&old_k)
+        {
+            prev.id = peer_id.clone();
+            let old_cfg_enabled = old_cfg_peers
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&peer_id))
+                .map(|(_, en)| *en);
+            if old_cfg_enabled != Some(new_cfg_enabled) && prev.enabled != new_cfg_enabled {
+                let prev_status = prev.status;
+                prev.enabled = new_cfg_enabled;
+                if !new_cfg_enabled {
+                    prev.status = PeerConnectionStatus::Disconnected;
+                    let should_disconnect =
+                        should_disconnect_peer(active_peer, &peer_id, prev_status);
+                    newly_disabled_peers.push((peer_id.clone(), should_disconnect));
+                } else {
+                    prev.paused_by_user = false;
+                }
+            }
+            synced.insert(peer_id, prev);
+        } else {
+            synced.insert(
+                peer_id.clone(),
+                ManagedPeerEntry {
+                    id: peer_id,
+                    enabled: new_cfg_enabled,
+                    paused_by_user: false,
+                    status: PeerConnectionStatus::Disconnected,
+                    last_attempt_at: None,
+                },
+            );
+        }
+    }
+
+    let removed_peers = remaining_old
+        .into_iter()
+        .map(|(k, entry)| {
+            let should_disconnect = should_disconnect_peer(active_peer, &k, entry.status);
+            (k, should_disconnect)
+        })
+        .collect();
+
+    LivePeerSyncResult {
+        peers: synced,
+        removed_peers,
+        newly_disabled_peers,
     }
 }
 
@@ -2784,5 +3079,599 @@ enabled = false
         assert!(mgr.disable_cla("merc-1").await.is_err());
         assert!(!gate.is_silenced());
         assert!(mgr.get_cla_config("merc-1").await.unwrap().enabled);
+    }
+
+    struct RecordingObserver {
+        events: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
+        lock_probe: Option<Arc<RwLock<HashMap<String, ManagedClaEntry>>>>,
+        lock_was_free: std::sync::atomic::AtomicBool,
+    }
+
+    impl RecordingObserver {
+        fn new(lock_probe: Option<Arc<RwLock<HashMap<String, ManagedClaEntry>>>>) -> Self {
+            Self {
+                events: std::sync::Mutex::new(Vec::new()),
+                lock_probe,
+                lock_was_free: std::sync::atomic::AtomicBool::new(true),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<(String, String, Vec<String>)> {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn clear(&self) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    impl crate::cla_observer::PeerObserver for RecordingObserver {
+        fn on_cla_registered(&self, cla_name: &str, cla_type: &str, aliases: &[String]) {
+            if let Some(ref probe) = self.lock_probe
+                && probe.try_read().is_err()
+            {
+                self.lock_was_free
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.events.lock().unwrap_or_else(|e| e.into_inner()).push((
+                cla_name.to_string(),
+                cla_type.to_string(),
+                aliases.to_vec(),
+            ));
+        }
+
+        fn on_peer_up(
+            &self,
+            _cla_name: &str,
+            _cla_type: &str,
+            _addr: &hardy_bpa::cla::ClaAddress,
+            _node_ids: &[NodeId],
+        ) {
+        }
+
+        fn on_peer_down(&self, _cla_name: &str, _addr: &hardy_bpa::cla::ClaAddress) {}
+    }
+
+    #[tokio::test]
+    async fn test_live_alias_update_under_session_active_lock_notifies_observer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cla_observer::{ClaLifecycleGate, ObservedCla};
+        use crate::config::cla::{ClaType, MercuryArqHamConfig, MercuryPeerHamConfig};
+
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "callsign = \"STATA\"\nnode-id = \"dtn://stata/\"\n\n[storage]\nin-memory = true\n",
+        )?;
+
+        let mgr = ClaManager::new();
+        mgr.configure_runtime(Some(cfg_path.clone()), Some("STATA".to_string()), None)
+            .await;
+
+        let observer = Arc::new(RecordingObserver::new(Some(mgr.managed_clas.clone())));
+        let gate = ClaLifecycleGate::new();
+        let _observed_cla = ObservedCla::wrap_with_gate(
+            "merc-live",
+            "mercury-arq",
+            vec!["MERCURY".to_string()],
+            Arc::new(DummyCla),
+            observer.clone(),
+            gate.clone(),
+        );
+        // Also register the same observer at manager level to verify deduplication.
+        mgr.set_peer_observer(observer.clone()).await;
+        observer.clear();
+
+        let base_cfg = ClaConfig {
+            name: "merc-live".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
+                peers: vec![MercuryPeerHamConfig {
+                    callsign: "STATB".to_string(),
+                    enabled: true,
+                    node_id: None,
+                    schedule: None,
+                    max_retries: None,
+                }],
+                ..Default::default()
+            }),
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: vec!["VHF".to_string()],
+            modem_process: None,
+            cat_control: None,
+        };
+
+        let mut entry = ManagedClaEntry::from_config(base_cfg.clone());
+        entry.state = ClaOperationalState::Connected;
+        entry.active_peer = Some("STATB".to_string());
+        entry.lifecycle_gate = Some(gate);
+        mgr.register_managed_cla(entry).await;
+
+        // Structural edit while Connected must be rejected with 409 SESSION_ACTIVE_LOCK.
+        let mut locked_cfg = base_cfg.clone();
+        if let ClaType::MercuryArq(ref mut m) = locked_cfg.cla_type {
+            m.control_addr = "127.0.0.1:9300".parse()?;
+        }
+        let locked_err = mgr.upsert_cla(locked_cfg, false, true).await;
+        assert!(matches!(locked_err, Err((409, ref msg)) if msg.contains("SESSION_ACTIVE_LOCK")));
+        assert!(observer.snapshot().is_empty());
+
+        // Live alias + advertise edit while Connected persists and notifies observer outside locks.
+        let mut updated_cfg = base_cfg.clone();
+        updated_cfg.aliases = vec!["40m".to_string(), "qrp".to_string()];
+        updated_cfg.advertise = false;
+        mgr.upsert_cla(updated_cfg, false, true)
+            .await
+            .map_err(|(code, msg)| format!("upsert_cla failed ({code}): {msg}"))?;
+
+        assert!(
+            observer
+                .lock_was_free
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "on_cla_registered must be called outside managed_clas lock"
+        );
+        let events = observer.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "merc-live");
+        assert_eq!(events[0].1, "mercury-arq");
+        assert_eq!(
+            events[0].2,
+            vec!["40M".to_string(), "MERCURY".to_string(), "QRP".to_string()]
+        );
+
+        let reloaded = crate::config::HamConfig::load(Some(&cfg_path))?;
+        assert_eq!(reloaded.clas.len(), 1);
+        assert_eq!(reloaded.clas[0].aliases, vec!["40m", "qrp"]);
+        assert!(!reloaded.clas[0].advertise);
+
+        // Clearing aliases notifies observer with only the built-in transport tag.
+        observer.clear();
+        let mut cleared_cfg = base_cfg;
+        cleared_cfg.aliases = Vec::new();
+        cleared_cfg.advertise = true;
+        mgr.upsert_cla(cleared_cfg, false, false)
+            .await
+            .map_err(|(code, msg)| format!("upsert_cla failed ({code}): {msg}"))?;
+
+        let events = observer.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].2, vec!["MERCURY".to_string()]);
+
+        // Also verify manager-level observer works when a CLA has no lifecycle_gate.
+        let mgr_only = ClaManager::new();
+        let mgr_obs = Arc::new(RecordingObserver::new(Some(mgr_only.managed_clas.clone())));
+        mgr_only.set_peer_observer(mgr_obs.clone()).await;
+        let tcp_cfg = ClaConfig {
+            name: "tcp-live".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::TcpClv4(Default::default()),
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let mut tcp_entry = ManagedClaEntry::from_config(tcp_cfg.clone());
+        tcp_entry.state = ClaOperationalState::Connected;
+        mgr_only.register_managed_cla(tcp_entry).await;
+
+        let mut tcp_updated = tcp_cfg;
+        tcp_updated.aliases = vec!["HAMNET".to_string()];
+        mgr_only
+            .upsert_cla(tcp_updated, false, false)
+            .await
+            .map_err(|(code, msg)| format!("upsert_cla failed ({code}): {msg}"))?;
+        let mgr_events = mgr_obs.snapshot();
+        assert_eq!(mgr_events.len(), 1);
+        assert_eq!(mgr_events[0].0, "tcp-live");
+        assert_eq!(mgr_events[0].1, "tcpclv4");
+        assert_eq!(
+            mgr_events[0].2,
+            vec!["HAMNET".to_string(), "TCPCL".to_string()]
+        );
+        assert!(
+            mgr_obs
+                .lock_was_free
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_peer_edit_under_session_active_lock_syncs_peers_and_preserves_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::config::cla::{
+            ClaType, MercuryArqHamConfig, MercuryPeerHamConfig, Tcpclv4HamConfig,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpyEndpoint {
+            ended_callsigns: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ContactExecutionEndpoint for SpyEndpoint {
+            async fn start_contact(
+                &self,
+                _callsign: &str,
+                _node_id: Option<&NodeId>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            async fn end_contact(&self, callsign: &str) -> Result<(), String> {
+                self.ended_callsigns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(callsign.to_string());
+                Ok(())
+            }
+            async fn is_active(&self) -> bool {
+                true
+            }
+        }
+
+        struct SpyHandle {
+            abort_calls: Arc<AtomicUsize>,
+        }
+        #[hardy_async::async_trait]
+        impl ClaRuntimeHandle for SpyHandle {
+            async fn abort(&self) -> Result<(), String> {
+                self.abort_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn snapshot_tnc(&self) -> TncTelemetryDto {
+                TncTelemetryDto::default()
+            }
+            async fn shutdown_and_unregister(&self) {}
+        }
+
+        let mk_peer = |callsign: &str, enabled: bool| MercuryPeerHamConfig {
+            callsign: callsign.to_string(),
+            enabled,
+            node_id: None,
+            schedule: None,
+            max_retries: None,
+        };
+
+        let mgr = ClaManager::new();
+        let ended_callsigns = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let abort_calls = Arc::new(AtomicUsize::new(0));
+        let endpoint: Arc<dyn ContactExecutionEndpoint> = Arc::new(SpyEndpoint {
+            ended_callsigns: ended_callsigns.clone(),
+        });
+
+        let base_cfg = ClaConfig {
+            name: "merc-peers".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
+                peers: vec![
+                    mk_peer("STATB", true),
+                    mk_peer("STATC", false),
+                    mk_peer("STATD", true),
+                ],
+                ..Default::default()
+            }),
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+
+        let mut entry = ManagedClaEntry::from_config(base_cfg.clone());
+        entry.state = ClaOperationalState::Connected;
+        entry.active_peer = Some("STATB".to_string());
+        entry.runtime_handle = Some(Arc::new(SpyHandle {
+            abort_calls: abort_calls.clone(),
+        }));
+        if let Some(p) = entry.peers.get_mut("STATB") {
+            p.status = PeerConnectionStatus::Connected;
+            p.last_attempt_at = Some("2026-01-01T12:00:00Z".to_string());
+        }
+        if let Some(p) = entry.peers.get_mut("STATC") {
+            p.paused_by_user = true;
+            p.last_attempt_at = Some("2026-01-01T11:00:00Z".to_string());
+        }
+        mgr.register_managed_cla(entry).await;
+
+        for cs in ["STATB", "STATC", "STATD"] {
+            mgr.register_contact_peer(cs.to_string(), None, endpoint.clone())
+                .await;
+        }
+
+        // 1. Retain STATB & STATC (including a duplicate STATB entry), delete idle STATD,
+        // add STATE (disabled) & STATF (enabled).
+        let mut edit1 = base_cfg.clone();
+        if let ClaType::MercuryArq(ref mut m) = edit1.cla_type {
+            m.peers = vec![
+                mk_peer("STATB", true),
+                mk_peer("statb", true),
+                mk_peer("STATC", false),
+                mk_peer("STATE", false),
+                mk_peer("STATF", true),
+            ];
+        }
+        mgr.upsert_cla(edit1.clone(), false, false)
+            .await
+            .map_err(|(code, msg)| format!("upsert_cla failed ({code}): {msg}"))?;
+
+        let peers = mgr.list_cla_peers("merc-peers").await?;
+        let ids: Vec<&str> = peers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["STATB", "STATC", "STATE", "STATF"]);
+
+        let statb = peers
+            .iter()
+            .find(|p| p.id == "STATB")
+            .ok_or("STATB missing")?;
+        assert!(statb.enabled);
+        assert!(!statb.paused_by_user);
+        assert_eq!(statb.status, PeerConnectionStatus::Connected);
+        assert_eq!(
+            statb.last_attempt_at.as_deref(),
+            Some("2026-01-01T12:00:00Z")
+        );
+
+        let statc = peers
+            .iter()
+            .find(|p| p.id == "STATC")
+            .ok_or("STATC missing")?;
+        assert!(!statc.enabled);
+        assert!(statc.paused_by_user);
+        assert_eq!(statc.status, PeerConnectionStatus::Disconnected);
+        assert_eq!(
+            statc.last_attempt_at.as_deref(),
+            Some("2026-01-01T11:00:00Z")
+        );
+
+        let state_peer = peers
+            .iter()
+            .find(|p| p.id == "STATE")
+            .ok_or("STATE missing")?;
+        assert!(!state_peer.enabled);
+        assert!(!state_peer.paused_by_user);
+        assert_eq!(state_peer.status, PeerConnectionStatus::Disconnected);
+        assert!(state_peer.last_attempt_at.is_none());
+
+        let statf = peers
+            .iter()
+            .find(|p| p.id == "STATF")
+            .ok_or("STATF missing")?;
+        assert!(statf.enabled);
+        assert!(!statf.paused_by_user);
+        assert_eq!(statf.status, PeerConnectionStatus::Disconnected);
+        assert!(statf.last_attempt_at.is_none());
+
+        // Idle peer deletion must NOT abort the active STATB session, and must prune STATD.
+        assert!(
+            ended_callsigns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        assert_eq!(abort_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !mgr.list_peer_statuses()
+                .await
+                .iter()
+                .any(|s| s.address == "STATD")
+        );
+        assert!(
+            !mgr.contact_peers
+                .read()
+                .await
+                .iter()
+                .any(|p| p.callsign == "STATD")
+        );
+
+        // 2. Deleting the active peer STATB cleanly disconnects it and clears active_peer.
+        let mut edit2 = edit1;
+        if let ClaType::MercuryArq(ref mut m) = edit2.cla_type {
+            m.peers = vec![mk_peer("STATC", false), mk_peer("STATF", true)];
+        }
+        mgr.upsert_cla(edit2, false, false)
+            .await
+            .map_err(|(code, msg)| format!("upsert_cla failed ({code}): {msg}"))?;
+
+        assert_eq!(
+            *ended_callsigns.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["STATB".to_string()]
+        );
+        assert_eq!(abort_calls.load(Ordering::SeqCst), 1);
+        let active_after = mgr
+            .managed_clas
+            .read()
+            .await
+            .get("merc-peers")
+            .and_then(|e| e.active_peer.clone());
+        assert!(active_after.is_none());
+        let peers_after = mgr.list_cla_peers("merc-peers").await?;
+        let ids_after: Vec<&str> = peers_after.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids_after, vec!["STATC", "STATF"]);
+
+        // 3. TcpClv4 peer sync preserves retained peer runtime state and prunes removed disabled_peers.
+        let tcp_cfg = ClaConfig {
+            name: "tcp-peers".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::TcpClv4(Tcpclv4HamConfig {
+                address: Some("127.0.0.1:4556".parse()?),
+                peers: Some(vec![
+                    "10.0.0.1:4556".to_string(),
+                    "10.0.0.2:4556".to_string(),
+                ]),
+                disabled_peers: vec!["10.0.0.2:4556".to_string()],
+                ..Default::default()
+            }),
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let mut tcp_entry = ManagedClaEntry::from_config(tcp_cfg.clone());
+        tcp_entry.state = ClaOperationalState::Connected;
+        if let Some(p) = tcp_entry.peers.get_mut("10.0.0.1:4556") {
+            p.paused_by_user = true;
+            p.status = PeerConnectionStatus::Connected;
+            p.last_attempt_at = Some("2026-01-01T13:00:00Z".to_string());
+        }
+        mgr.register_managed_cla(tcp_entry).await;
+
+        let mut tcp_edit = tcp_cfg;
+        if let ClaType::TcpClv4(ref mut t) = tcp_edit.cla_type {
+            t.peers = Some(vec![
+                "10.0.0.1:4556".to_string(),
+                "10.0.0.3:4556".to_string(),
+            ]);
+        }
+        mgr.upsert_cla(tcp_edit, false, false)
+            .await
+            .map_err(|(code, msg)| format!("upsert_cla failed ({code}): {msg}"))?;
+
+        let tcp_peers = mgr.list_cla_peers("tcp-peers").await?;
+        let tcp_ids: Vec<&str> = tcp_peers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(tcp_ids, vec!["10.0.0.1:4556", "10.0.0.3:4556"]);
+        let p1 = tcp_peers
+            .iter()
+            .find(|p| p.id == "10.0.0.1:4556")
+            .ok_or("10.0.0.1:4556 missing")?;
+        assert!(p1.enabled);
+        assert!(p1.paused_by_user);
+        assert_eq!(p1.status, PeerConnectionStatus::Connected);
+        assert_eq!(p1.last_attempt_at.as_deref(), Some("2026-01-01T13:00:00Z"));
+        let p3 = tcp_peers
+            .iter()
+            .find(|p| p.id == "10.0.0.3:4556")
+            .ok_or("10.0.0.3:4556 missing")?;
+        assert!(p3.enabled);
+        assert!(!p3.paused_by_user);
+        assert_eq!(p3.status, PeerConnectionStatus::Disconnected);
+
+        let updated_tcp_cfg = mgr
+            .get_cla_config("tcp-peers")
+            .await
+            .ok_or("tcp-peers config missing")?;
+        if let ClaType::TcpClv4(t) = updated_tcp_cfg.cla_type {
+            assert!(t.disabled_peers.is_empty());
+        } else {
+            return Err("expected TcpClv4 config".into());
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_edit_under_session_active_lock_persist_failure_rolls_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cla_observer::{ClaLifecycleGate, ObservedCla};
+        use crate::config::cla::{ClaType, MercuryArqHamConfig, MercuryPeerHamConfig};
+
+        let dir = tempfile::tempdir()?;
+        let bad_path = dir.path().join("nonexistent-subdir").join("config.toml");
+
+        let mgr = ClaManager::new();
+        mgr.configure_runtime(Some(bad_path), Some("STATA".to_string()), None)
+            .await;
+
+        let observer = Arc::new(RecordingObserver::new(None));
+        let gate = ClaLifecycleGate::new();
+        let _observed = ObservedCla::wrap_with_gate(
+            "merc-fail",
+            "mercury-arq",
+            vec!["MERCURY".to_string(), "VHF".to_string()],
+            Arc::new(DummyCla),
+            observer.clone(),
+            gate.clone(),
+        );
+        mgr.set_peer_observer(observer.clone()).await;
+        observer.clear();
+
+        let mk_peer = |callsign: &str, enabled: bool| MercuryPeerHamConfig {
+            callsign: callsign.to_string(),
+            enabled,
+            node_id: None,
+            schedule: None,
+            max_retries: None,
+        };
+
+        let initial_cfg = ClaConfig {
+            name: "merc-fail".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
+                peers: vec![mk_peer("STATB", true), mk_peer("STATC", false)],
+                ..Default::default()
+            }),
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: vec!["VHF".to_string()],
+            modem_process: None,
+            cat_control: None,
+        };
+
+        let mut entry = ManagedClaEntry::from_config(initial_cfg.clone());
+        entry.state = ClaOperationalState::Connected;
+        entry.active_peer = Some("STATB".to_string());
+        entry.lifecycle_gate = Some(gate);
+        if let Some(p) = entry.peers.get_mut("STATB") {
+            p.paused_by_user = true;
+            p.status = PeerConnectionStatus::Connected;
+            p.last_attempt_at = Some("2026-01-01T14:00:00Z".to_string());
+        }
+        mgr.register_managed_cla(entry).await;
+
+        let mut attempted_cfg = initial_cfg;
+        attempted_cfg.aliases = vec!["UHF".to_string()];
+        attempted_cfg.advertise = false;
+        if let ClaType::MercuryArq(ref mut m) = attempted_cfg.cla_type {
+            m.peers = vec![mk_peer("STATB", true), mk_peer("STATD", true)];
+        }
+
+        let res = mgr.upsert_cla(attempted_cfg, false, true).await;
+        assert!(matches!(res, Err((500, _))));
+
+        // Config, live peers, and observer must all remain untouched on persistence failure.
+        let stored_cfg = mgr
+            .get_cla_config("merc-fail")
+            .await
+            .ok_or("merc-fail missing")?;
+        assert_eq!(stored_cfg.aliases, vec!["VHF".to_string()]);
+        assert!(stored_cfg.advertise);
+
+        let peers = mgr.list_cla_peers("merc-fail").await?;
+        let ids: Vec<&str> = peers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["STATB", "STATC"]);
+        let statb = peers
+            .iter()
+            .find(|p| p.id == "STATB")
+            .ok_or("STATB missing")?;
+        assert!(statb.enabled);
+        assert!(statb.paused_by_user);
+        assert_eq!(statb.status, PeerConnectionStatus::Connected);
+        assert_eq!(
+            statb.last_attempt_at.as_deref(),
+            Some("2026-01-01T14:00:00Z")
+        );
+
+        assert!(
+            observer.snapshot().is_empty(),
+            "observer must not be notified when persistence fails"
+        );
+        Ok(())
     }
 }
