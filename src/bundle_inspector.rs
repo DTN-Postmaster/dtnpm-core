@@ -76,6 +76,295 @@ pub struct BundleDetail {
     pub routing_extensions: Option<crate::mesh_blocks::RoutingExtensionsSummary>,
 }
 
+/// Maximum payload size inspected for structured JSON or CBOR SenML detection (256 KiB).
+const MAX_STRUCTURED_SNIFF_BYTES: usize = 262_144;
+/// Maximum number of CBOR SenML records inspected in a single pack.
+const MAX_CBOR_SENML_RECORDS: usize = 4_096;
+/// Maximum number of key-value pairs allowed in a single CBOR SenML record map.
+const MAX_CBOR_SENML_MAP_ENTRIES: usize = 64;
+/// Maximum nesting depth when skipping unknown/extension CBOR values in a SenML record.
+const MAX_CBOR_SKIP_DEPTH: usize = 8;
+
+/// Returns `true` if a JSON object carries RFC 8428 SenML indicator fields
+/// (`"bn"`, `"n"`, `"v"`, `"vs"`, or legacy SenML `"e"` on top-level objects).
+fn is_json_senml_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allow_legacy_e: bool,
+) -> bool {
+    obj.get("bn").is_some_and(serde_json::Value::is_string)
+        || obj.get("n").is_some_and(serde_json::Value::is_string)
+        || obj.get("v").is_some_and(serde_json::Value::is_number)
+        || obj.get("vs").is_some_and(serde_json::Value::is_string)
+        || (allow_legacy_e && obj.get("e").is_some_and(serde_json::Value::is_array))
+}
+
+fn is_json_senml(val: &serde_json::Value) -> bool {
+    if let Some(arr) = val.as_array() {
+        !arr.is_empty()
+            && arr.iter().all(serde_json::Value::is_object)
+            && arr.iter().any(|item| {
+                item.as_object()
+                    .is_some_and(|obj| is_json_senml_object(obj, false))
+            })
+    } else if let Some(obj) = val.as_object() {
+        is_json_senml_object(obj, true)
+    } else {
+        false
+    }
+}
+
+struct NotCborSenml;
+
+impl From<hardy_cbor::decode::Error> for NotCborSenml {
+    fn from(_: hardy_cbor::decode::Error) -> Self {
+        Self
+    }
+}
+
+enum CborSenmlKey {
+    /// Standard RFC 8428 §6 integer label in `-6..=8`.
+    Label(i8),
+    /// Extension label (other integer or text string per RFC 8428 §4.4).
+    Extension,
+}
+
+impl hardy_cbor::decode::FromCbor for CborSenmlKey {
+    type Error = NotCborSenml;
+
+    fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
+        let ((key, shortest), len) =
+            hardy_cbor::decode::parse_value(data, |val, shortest, tags| {
+                if !tags.is_empty() {
+                    return Err(NotCborSenml);
+                }
+                let key = match val {
+                    hardy_cbor::decode::Value::UnsignedInteger(v) if v <= 8 => Self::Label(v as i8),
+                    hardy_cbor::decode::Value::NegativeInteger(n) if n <= 5 => {
+                        Self::Label(-1 - (n as i8))
+                    }
+                    hardy_cbor::decode::Value::UnsignedInteger(_)
+                    | hardy_cbor::decode::Value::NegativeInteger(_)
+                    | hardy_cbor::decode::Value::Text(_)
+                    | hardy_cbor::decode::Value::TextStream(_) => Self::Extension,
+                    _ => return Err(NotCborSenml),
+                };
+                Ok((key, shortest))
+            })?;
+        Ok((key, shortest, len))
+    }
+}
+
+enum CborSenmlValue {
+    Unsigned(u64),
+    Negative,
+    FiniteFloat,
+    Text { non_empty: bool },
+    Bool,
+    Bytes,
+}
+
+impl hardy_cbor::decode::FromCbor for CborSenmlValue {
+    type Error = NotCborSenml;
+
+    fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
+        let ((parsed, shortest), len) =
+            hardy_cbor::decode::parse_value(data, |val, shortest, tags| {
+                if !tags.is_empty() {
+                    return Err(NotCborSenml);
+                }
+                let parsed = match val {
+                    hardy_cbor::decode::Value::UnsignedInteger(v) => Self::Unsigned(v),
+                    hardy_cbor::decode::Value::NegativeInteger(_) => Self::Negative,
+                    hardy_cbor::decode::Value::Float(f) if f.is_finite() => Self::FiniteFloat,
+                    hardy_cbor::decode::Value::Text(s) => Self::Text {
+                        non_empty: !s.is_empty(),
+                    },
+                    hardy_cbor::decode::Value::TextStream(chunks) => Self::Text {
+                        non_empty: chunks.iter().any(|c| !c.is_empty()),
+                    },
+                    hardy_cbor::decode::Value::True | hardy_cbor::decode::Value::False => {
+                        Self::Bool
+                    }
+                    hardy_cbor::decode::Value::Bytes(_)
+                    | hardy_cbor::decode::Value::ByteStream(_) => Self::Bytes,
+                    _ => return Err(NotCborSenml),
+                };
+                Ok((parsed, shortest))
+            })?;
+        Ok((parsed, shortest, len))
+    }
+}
+
+struct CborSenmlRecordFlags {
+    has_senml_label: bool,
+    has_name: bool,
+    has_value: bool,
+}
+
+fn apply_cbor_senml_field(
+    label: i8,
+    value: CborSenmlValue,
+    flags: &mut CborSenmlRecordFlags,
+) -> Result<(), NotCborSenml> {
+    match (label, value) {
+        // bver (-1): positive unsigned integer (default 10 per RFC 8428 §4.5.1)
+        (-1, CborSenmlValue::Unsigned(v)) if v > 0 => Ok(()),
+        // bn (-2), n (0): text string
+        (-2 | 0, CborSenmlValue::Text { non_empty }) => {
+            flags.has_name |= non_empty;
+            Ok(())
+        }
+        // bu (-4), u (1): text string
+        (-4 | 1, CborSenmlValue::Text { .. }) => Ok(()),
+        // vs (3): text string value
+        (3, CborSenmlValue::Text { .. }) => {
+            flags.has_value = true;
+            Ok(())
+        }
+        // vb (4): boolean value
+        (4, CborSenmlValue::Bool) => {
+            flags.has_value = true;
+            Ok(())
+        }
+        // v (2), s (5): numeric value / sum
+        (
+            2 | 5,
+            CborSenmlValue::Unsigned(_) | CborSenmlValue::Negative | CborSenmlValue::FiniteFloat,
+        ) => {
+            flags.has_value = true;
+            Ok(())
+        }
+        // bt (-3), bv (-5), bs (-6), t (6), ut (7): numeric base / time fields
+        (
+            -3 | -5 | -6 | 6 | 7,
+            CborSenmlValue::Unsigned(_) | CborSenmlValue::Negative | CborSenmlValue::FiniteFloat,
+        ) => Ok(()),
+        // vd (8): binary data value (RFC 8428 §6 byte string; also tolerate text string)
+        (8, CborSenmlValue::Bytes | CborSenmlValue::Text { .. }) => {
+            flags.has_value = true;
+            Ok(())
+        }
+        _ => Err(NotCborSenml),
+    }
+}
+
+fn parse_cbor_senml_record(
+    map: &mut hardy_cbor::decode::Map,
+    _shortest: bool,
+    tags: &[u64],
+) -> Result<CborSenmlRecordFlags, NotCborSenml> {
+    if !tags.is_empty() {
+        return Err(NotCborSenml);
+    }
+    if let Some(count) = map.count()
+        && (count == 0 || count > MAX_CBOR_SENML_MAP_ENTRIES)
+    {
+        return Err(NotCborSenml);
+    }
+
+    let mut entry_count: usize = 0;
+    let mut seen_labels: u16 = 0;
+    let mut flags = CborSenmlRecordFlags {
+        has_senml_label: false,
+        has_name: false,
+        has_value: false,
+    };
+
+    while !map.at_end()? {
+        entry_count += 1;
+        if entry_count > MAX_CBOR_SENML_MAP_ENTRIES {
+            return Err(NotCborSenml);
+        }
+
+        let key = map.parse::<hardy_cbor::decode::Untagged<CborSenmlKey>>()?.0;
+
+        match key {
+            CborSenmlKey::Label(label) => {
+                // Labels span -6..=8 (15 distinct bits in 0..=14).
+                let Some(bit_idx) = label.checked_add(6).and_then(|v| u32::try_from(v).ok()) else {
+                    return Err(NotCborSenml);
+                };
+                let Some(bit) = 1u16.checked_shl(bit_idx) else {
+                    return Err(NotCborSenml);
+                };
+                if (seen_labels & bit) != 0 {
+                    return Err(NotCborSenml);
+                }
+                seen_labels |= bit;
+                flags.has_senml_label = true;
+
+                let value = map
+                    .parse::<hardy_cbor::decode::Untagged<CborSenmlValue>>()?
+                    .0;
+                apply_cbor_senml_field(label, value, &mut flags)?;
+            }
+            CborSenmlKey::Extension => {
+                map.skip_value(MAX_CBOR_SKIP_DEPTH)?;
+            }
+        }
+    }
+
+    if entry_count == 0 || !flags.has_senml_label {
+        return Err(NotCborSenml);
+    }
+
+    Ok(flags)
+}
+
+/// Returns `true` if `data` is a well-formed RFC 8428 §6 CBOR SenML pack
+/// (`application/senml+cbor`), bounded against oversized or deeply nested inputs.
+fn is_cbor_senml(data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > MAX_STRUCTURED_SNIFF_BYTES {
+        return false;
+    }
+
+    // Allow optional RFC 8949 self-described CBOR tag (55799 = 0xD9 0xD9 0xF7).
+    let cbor = data.strip_prefix(&[0xD9, 0xD9, 0xF7]).unwrap_or(data);
+
+    // Must start with an untagged non-empty CBOR array head (0x81..=0x9B or indefinite 0x9F).
+    if !matches!(cbor.first(), Some(0x81..=0x9B | 0x9F)) {
+        return false;
+    }
+
+    let parsed = hardy_cbor::decode::parse_array(cbor, |arr, _, tags| {
+        if !tags.is_empty() {
+            return Err(NotCborSenml);
+        }
+        if let Some(count) = arr.count()
+            && (count == 0 || count > MAX_CBOR_SENML_RECORDS)
+        {
+            return Err(NotCborSenml);
+        }
+
+        let mut record_count: usize = 0;
+        let mut has_name = false;
+        let mut has_value = false;
+
+        while !arr.at_end()? {
+            record_count += 1;
+            if record_count > MAX_CBOR_SENML_RECORDS {
+                return Err(NotCborSenml);
+            }
+            // Each element must be an untagged non-empty CBOR map (0xA1..=0xBB or 0xBF).
+            if !matches!(cbor.get(arr.offset()), Some(0xA1..=0xBB | 0xBF)) {
+                return Err(NotCborSenml);
+            }
+
+            let flags = arr.parse_map(parse_cbor_senml_record)?;
+            has_name |= flags.has_name;
+            has_value |= flags.has_value;
+        }
+
+        if record_count == 0 || !has_name || !has_value {
+            return Err(NotCborSenml);
+        }
+
+        Ok(())
+    });
+
+    matches!(parsed, Ok(((), consumed)) if consumed == cbor.len())
+}
+
 /// Infers the MIME type and whether a payload is binary or textual.
 #[must_use]
 pub fn infer_mime_type(data: &[u8]) -> (&'static str, bool) {
@@ -220,22 +509,12 @@ pub fn infer_mime_type(data: &[u8]) -> (&'static str, bool) {
             return ("application/vnd.google-earth.kml+xml", false);
         }
 
-        if data.len() <= 262_144
+        if data.len() <= MAX_STRUCTURED_SNIFF_BYTES
             && (trimmed.starts_with('{') || trimmed.starts_with('['))
             && let Ok(full_text) = std::str::from_utf8(data)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(full_text)
         {
-            let is_senml = if let Some(arr) = val.as_array() {
-                arr.iter().any(|item| {
-                    item.get("n").is_some() || item.get("v").is_some() || item.get("bn").is_some()
-                })
-            } else if let Some(obj) = val.as_object() {
-                obj.contains_key("bn") || obj.contains_key("n") || obj.contains_key("e")
-            } else {
-                false
-            };
-
-            if is_senml {
+            if is_json_senml(&val) {
                 return ("application/senml+json", false);
             }
 
@@ -253,6 +532,10 @@ pub fn infer_mime_type(data: &[u8]) -> (&'static str, bool) {
             return ("text/markdown", false);
         }
         return ("text/plain", false);
+    }
+
+    if is_cbor_senml(data) {
+        return ("application/senml+cbor", true);
     }
 
     ("application/octet-stream", true)
@@ -897,10 +1180,367 @@ mod tests {
             ("application/senml+json", false)
         );
 
+        let senml_nv = r#"[{"n":"temp","v":23.1}]"#;
+        assert_eq!(
+            infer_mime_type(senml_nv.as_bytes()),
+            ("application/senml+json", false)
+        );
+
+        let senml_vs_array = r#"[{"vs":"STANDBY"}]"#;
+        assert_eq!(
+            infer_mime_type(senml_vs_array.as_bytes()),
+            ("application/senml+json", false)
+        );
+
+        let senml_vs_named = r#"[{"n":"state/mode","vs":"STANDBY"}]"#;
+        assert_eq!(
+            infer_mime_type(senml_vs_named.as_bytes()),
+            ("application/senml+json", false)
+        );
+
+        let senml_vs_object = r#"{"vs":"OK"}"#;
+        assert_eq!(
+            infer_mime_type(senml_vs_object.as_bytes()),
+            ("application/senml+json", false)
+        );
+
+        let senml_legacy_e = r#"{"bn":"urn:dev:","e":[{"n":"temp","v":23.1}]}"#;
+        assert_eq!(
+            infer_mime_type(senml_legacy_e.as_bytes()),
+            ("application/senml+json", false)
+        );
+
         let generic_json = r#"{"station":"F4JXQ","active":true}"#;
         assert_eq!(
             infer_mime_type(generic_json.as_bytes()),
             ("application/json", false)
+        );
+
+        let non_senml_array = r#"[{"foo":"bar"}]"#;
+        assert_eq!(
+            infer_mime_type(non_senml_array.as_bytes()),
+            ("application/json", false)
+        );
+
+        let empty_array = r#"[]"#;
+        assert_eq!(
+            infer_mime_type(empty_array.as_bytes()),
+            ("application/json", false)
+        );
+
+        let wrong_type_senml_keys = r#"[{"vs":123,"n":42,"v":"not-a-number"}]"#;
+        assert_eq!(
+            infer_mime_type(wrong_type_senml_keys.as_bytes()),
+            ("application/json", false)
+        );
+
+        let mixed_array = r#"[{"n":"temp","v":23.1},"not-an-object"]"#;
+        assert_eq!(
+            infer_mime_type(mixed_array.as_bytes()),
+            ("application/json", false)
+        );
+    }
+
+    #[test]
+    fn test_infer_mime_type_cbor_senml() {
+        use hardy_cbor::encode;
+
+        // Standard RFC 8428 §6 SenML pack with base fields (-1..-6) and regular fields (0..7)
+        let numeric_pack = encode::emit_array(Some(2), |a| {
+            a.emit_map(Some(11), |m| {
+                m.emit(&-1i64);
+                m.emit(&10u64);
+                m.emit(&-2i64);
+                m.emit("urn:cbor:station:");
+                m.emit(&-3i64);
+                m.emit(&1_731_000_050.0f64);
+                m.emit(&-4i64);
+                m.emit("A");
+                m.emit(&-5i64);
+                m.emit(&0.0f64);
+                m.emit(&-6i64);
+                m.emit(&10.0f64);
+                m.emit(&0i64);
+                m.emit("solar_amps");
+                m.emit(&1i64);
+                m.emit("A");
+                m.emit(&2i64);
+                m.emit(&4.8f64);
+                m.emit(&6i64);
+                m.emit(&-5i64);
+                m.emit(&7i64);
+                m.emit(&60u64);
+            });
+            a.emit_map(Some(2), |m| {
+                m.emit(&0i64);
+                m.emit("rx_packets");
+                m.emit(&5i64);
+                m.emit(&7.0f64);
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&numeric_pack),
+            ("application/senml+cbor", true)
+        );
+
+        // RFC 8428 §6 pack using vs (3), vb (4), vd (8), and an extension text key
+        let typed_values_pack = encode::emit_array(Some(3), |a| {
+            a.emit_map(Some(3), |m| {
+                m.emit(&0i64);
+                m.emit("state/mode");
+                m.emit(&3i64);
+                m.emit("STANDBY");
+                m.emit("vendor_ext");
+                m.emit_array(Some(2), |ext| {
+                    ext.emit(&1u64);
+                    ext.emit(&2u64);
+                });
+            });
+            a.emit_map(Some(2), |m| {
+                m.emit(&0i64);
+                m.emit("status/online");
+                m.emit(&4i64);
+                m.emit(&true);
+            });
+            a.emit_map(Some(2), |m| {
+                m.emit(&0i64);
+                m.emit("raw/frame");
+                m.emit(&8i64);
+                m.emit(&encode::Bytes(&[0xDE, 0xAD, 0xBE, 0xEF]));
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&typed_values_pack),
+            ("application/senml+cbor", true)
+        );
+
+        // Indefinite-length array and map encoding
+        let indefinite_pack = encode::emit_array(None, |a| {
+            a.emit_map(None, |m| {
+                m.emit(&-2i64);
+                m.emit("urn:dev:node1:");
+                m.emit(&3i64);
+                m.emit("OK");
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&indefinite_pack),
+            ("application/senml+cbor", true)
+        );
+
+        // Self-described CBOR (tag 55799 = 0xD9 0xD9 0xF7) wrapping valid CBOR SenML
+        let mut self_described = vec![0xD9, 0xD9, 0xF7];
+        self_described.extend_from_slice(&numeric_pack);
+        assert_eq!(
+            infer_mime_type(&self_described),
+            ("application/senml+cbor", true)
+        );
+    }
+
+    #[test]
+    fn test_infer_mime_type_cbor_invalid_and_non_senml_fallback() {
+        use hardy_cbor::encode;
+
+        let valid_pack = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(2), |m| {
+                m.emit(&0i64);
+                m.emit("temp");
+                m.emit(&2i64);
+                m.emit(&21.5f64);
+            });
+        });
+
+        // Every truncated prefix must fall back cleanly without panicking
+        for len in 1..valid_pack.len() {
+            assert_eq!(
+                infer_mime_type(&valid_pack[..len]),
+                ("application/octet-stream", true),
+                "truncated CBOR prefix of len {len} must not classify as SenML"
+            );
+        }
+
+        // Trailing garbage bytes after valid CBOR SenML must not classify as SenML
+        let mut with_trailing = valid_pack.clone();
+        with_trailing.push(0x00);
+        assert_eq!(
+            infer_mime_type(&with_trailing),
+            ("application/octet-stream", true)
+        );
+
+        // Empty CBOR arrays (definite and indefinite)
+        assert_eq!(infer_mime_type(&[0x80]), ("application/octet-stream", true));
+        assert_eq!(
+            infer_mime_type(&[0x9F, 0xFF]),
+            ("application/octet-stream", true)
+        );
+
+        // Non-SenML CBOR array of maps with text keys: [{"foo": "bar"}]
+        let non_senml_text_keys = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(1), |m| {
+                m.emit("foo");
+                m.emit("bar");
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&non_senml_text_keys),
+            ("application/octet-stream", true)
+        );
+
+        // Non-SenML CBOR array of maps with out-of-range integer keys
+        let non_senml_int_keys = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(2), |m| {
+                m.emit(&100i64);
+                m.emit("foo");
+                m.emit(&200i64);
+                m.emit(&42u64);
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&non_senml_int_keys),
+            ("application/octet-stream", true)
+        );
+
+        // Non-SenML CBOR array resembling Basket RequestItem (key 0 is u64, not text)
+        let wrong_value_types = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(3), |m| {
+                m.emit(&0u64);
+                m.emit(&0u64);
+                m.emit(&1u64);
+                m.emit("dtn://node/doc");
+                m.emit(&2u64);
+                m.emit(&1024u64);
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&wrong_value_types),
+            ("application/octet-stream", true)
+        );
+
+        // Top-level CBOR map (not an array) must not classify as application/senml+cbor
+        let bare_map = encode::emit_map(Some(2), |m| {
+            m.emit(&0i64);
+            m.emit("temp");
+            m.emit(&2i64);
+            m.emit(&21.5f64);
+        });
+        assert_eq!(
+            infer_mime_type(&bare_map),
+            ("application/octet-stream", true)
+        );
+
+        // Missing value field, missing name field, or empty resolved name
+        let missing_value = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(1), |m| {
+                m.emit(&0i64);
+                m.emit("only_name");
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&missing_value),
+            ("application/octet-stream", true)
+        );
+
+        let missing_name = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(1), |m| {
+                m.emit(&2i64);
+                m.emit(&21.5f64);
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&missing_name),
+            ("application/octet-stream", true)
+        );
+
+        let empty_name = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(2), |m| {
+                m.emit(&0i64);
+                m.emit("");
+                m.emit(&2i64);
+                m.emit(&21.5f64);
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&empty_name),
+            ("application/octet-stream", true)
+        );
+
+        // Non-finite float (NaN / Inf) in SenML value field
+        for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad_cbor = encode::emit_array(Some(1), |a| {
+                a.emit_map(Some(2), |m| {
+                    m.emit(&0i64);
+                    m.emit("temp");
+                    m.emit(&2i64);
+                    m.emit(&bad_float);
+                });
+            });
+            assert_eq!(
+                infer_mime_type(&bad_cbor),
+                ("application/octet-stream", true)
+            );
+        }
+
+        // Duplicate SenML label in the same record map: [{0: "a", 0: "b", 2: 1}]
+        let duplicate_label = &[0x81, 0xA3, 0x00, 0x61, b'a', 0x00, 0x61, b'b', 0x02, 0x01];
+        assert_eq!(
+            infer_mime_type(duplicate_label),
+            ("application/octet-stream", true)
+        );
+
+        // Malformed / adversarial inputs: partial indefinite map, huge declared length, deep nesting
+        assert_eq!(
+            infer_mime_type(&[0x81, 0xBF, 0x00, 0xFF]),
+            ("application/octet-stream", true)
+        );
+        assert_eq!(
+            infer_mime_type(&[0x9A, 0xFF, 0xFF, 0xFF, 0xFF]),
+            ("application/octet-stream", true)
+        );
+
+        // Deeply nested extension value exceeding MAX_CBOR_SKIP_DEPTH
+        let mut deeply_nested = vec![0x81, 0xA3, 0x00, 0x61, b'a', 0x02, 0x01, 0x61, b'x'];
+        deeply_nested.extend(std::iter::repeat_n(0x81, MAX_CBOR_SKIP_DEPTH + 4));
+        deeply_nested.push(0x01);
+        assert_eq!(
+            infer_mime_type(&deeply_nested),
+            ("application/octet-stream", true)
+        );
+
+        // Zero bver (-1: 0), invalid UTF-8 in name, tag-flooded map key, and oversized payload
+        let zero_bver = encode::emit_array(Some(1), |a| {
+            a.emit_map(Some(3), |m| {
+                m.emit(&-1i64);
+                m.emit(&0u64);
+                m.emit(&0i64);
+                m.emit("temp");
+                m.emit(&2i64);
+                m.emit(&21.5f64);
+            });
+        });
+        assert_eq!(
+            infer_mime_type(&zero_bver),
+            ("application/octet-stream", true)
+        );
+
+        let invalid_utf8_name = &[0x81, 0xA2, 0x00, 0x62, 0xFF, 0xFE, 0x02, 0x01];
+        assert_eq!(
+            infer_mime_type(invalid_utf8_name),
+            ("application/octet-stream", true)
+        );
+
+        let mut tag_flood = vec![0x81, 0xA2];
+        tag_flood.extend(std::iter::repeat_n(0xC0, 256));
+        tag_flood.extend_from_slice(&[0x00, 0x61, b'a', 0x02, 0x01]);
+        assert_eq!(
+            infer_mime_type(&tag_flood),
+            ("application/octet-stream", true)
+        );
+
+        let mut oversized = vec![0x81, 0xA2, 0x00, 0x61, b'a', 0x02, 0x01];
+        oversized.resize(MAX_STRUCTURED_SNIFF_BYTES + 1, 0x00);
+        assert_eq!(
+            infer_mime_type(&oversized),
+            ("application/octet-stream", true)
         );
     }
 
