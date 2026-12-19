@@ -10,7 +10,7 @@ Core traits, configuration, storage, RF pacing, BPsec keystore, and BPA transpor
 - **BPA Transports (`bpa_client`, `mock_bpa`)**: Unified `BpaClient` trait backed by `LocalBpaClient` (`transport-local`), `GrpcBpaClient` (`transport-grpc`), and `MockBpa` for isolated unit/module testing.
 - **Persistence (`internal_storage`)**: Shared SQLite `Arc<Mutex<Connection>>` (`rusqlite`) supporting module schema migrations, synchronous 4-tier LRU application quotas (`ensure_capacity`), and visual lifetime expiration (ADR 16).
 - **Routing, CLA & Service Tracking (`routing`, `cla_manager`, `service_tracker`)**: Dynamic route management, peer status tracking, SSE event broadcasting, and BPA service registration.
-- **BPsec Security (`security`, `cli_security`)**: Directional HMAC-SHA256 integrity/signing keystore and BPv7 verification policies (`warn`, `strict`).
+- **BPSec Security (`security`, `cli_security`)**: Directional RFC 9172/9173 HMAC-SHA256 BIB integrity/signing keystore (supporting only the BPSec algorithms provided by upstream `hardy-bpv7`) and BPv7 verification policies (`strict`, `warn`, `ignore`).
 - **Contact Coordination (`coordinator`, `pacing`)**: Cron-based and one-shot RF contact schedules plus pacing utilities.
 - **Protocol & CLI Utilities (`basket`, `bundle_inspector`, `log_buffer`)**: BPv7 bundle inspection, Basket protocol types, and circular log buffering.
 
