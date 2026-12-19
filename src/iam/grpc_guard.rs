@@ -913,6 +913,7 @@ mod tests {
         let policy = Arc::new(PolicyEngine::load(None).unwrap());
         let auth_cfg = GrpcAuthConfig {
             enabled: true,
+            allow_unauthenticated_non_loopback: false,
             socket_path: None,
             socket_group: None,
             socket_mode: "0660".to_string(),
@@ -1076,6 +1077,7 @@ mod tests {
         let policy = Arc::new(PolicyEngine::load(None).unwrap());
         let auth_cfg = GrpcAuthConfig {
             enabled: false,
+            allow_unauthenticated_non_loopback: false,
             socket_path: Some(sock_path.clone()),
             socket_group: None,
             socket_mode: "0660".to_string(),

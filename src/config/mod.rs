@@ -11,7 +11,7 @@ fn default_node_id() -> String {
 }
 
 fn default_grpc_addr() -> SocketAddr {
-    SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 50051))
+    SocketAddr::from(([127, 0, 0, 1], 50051))
 }
 
 /// Root configuration structure for `dtnpm`.
@@ -431,41 +431,112 @@ pub fn parse_duration_secs(s: &str) -> u64 {
 
 /// Root IAM and PBAC configuration (`[auth]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
+#[serde(from = "RawAuthConfig", rename_all = "kebab-case")]
 pub struct AuthConfig {
     /// Authentication mode (`none`, `proxy`, or `local`).
     pub mode: AuthMode,
 
+    /// Explicit opt-in required to expose `mode = "none"` on a non-loopback listen address.
+    ///
+    /// Defaults to `false` (fail-closed): web servers refuse to bind `AuthMode::None` on
+    /// non-loopback interfaces unless this flag is explicitly set to `true`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unauthenticated_non_loopback: bool,
+
     /// Explicit usernames mapped to the `Admin` role (primarily for `proxy` mode).
-    #[serde(default, alias = "admin_users")]
     pub admin_users: Vec<String>,
 
     /// Explicit groups mapped to the `Admin` role (in `proxy` mode).
-    #[serde(default = "default_admin_groups", alias = "admin_groups")]
     pub admin_groups: Vec<String>,
 
     /// Optional path to an external OPA Rego policy file overriding the embedded policy.
-    #[serde(default, alias = "policy_path")]
     pub policy_path: Option<PathBuf>,
 
     /// Session time-to-live for `local` authentication cookies (e.g. `"24h"`).
-    #[serde(default = "default_session_ttl", alias = "session_ttl")]
     pub session_ttl: String,
 
     /// Reverse-proxy SSO parameters when `mode = "proxy"`.
-    #[serde(default)]
     pub proxy: ProxyAuthConfig,
+
+    /// Whether `[auth].mode` was explicitly set in the deserialized configuration source.
+    #[serde(skip)]
+    pub mode_explicit: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct RawAuthConfig {
+    mode: Option<AuthMode>,
+    #[serde(default, alias = "allow_unauthenticated_non_loopback")]
+    allow_unauthenticated_non_loopback: bool,
+    #[serde(default, alias = "admin_users")]
+    admin_users: Vec<String>,
+    #[serde(default = "default_admin_groups", alias = "admin_groups")]
+    admin_groups: Vec<String>,
+    #[serde(default, alias = "policy_path")]
+    policy_path: Option<PathBuf>,
+    #[serde(default = "default_session_ttl", alias = "session_ttl")]
+    session_ttl: String,
+    #[serde(default)]
+    proxy: ProxyAuthConfig,
+}
+
+impl Default for RawAuthConfig {
+    fn default() -> Self {
+        Self {
+            mode: None,
+            allow_unauthenticated_non_loopback: false,
+            admin_users: Vec::new(),
+            admin_groups: default_admin_groups(),
+            policy_path: None,
+            session_ttl: default_session_ttl(),
+            proxy: ProxyAuthConfig::default(),
+        }
+    }
+}
+
+impl From<RawAuthConfig> for AuthConfig {
+    fn from(raw: RawAuthConfig) -> Self {
+        Self {
+            mode: raw.mode.unwrap_or(AuthMode::None),
+            allow_unauthenticated_non_loopback: raw.allow_unauthenticated_non_loopback,
+            admin_users: raw.admin_users,
+            admin_groups: raw.admin_groups,
+            policy_path: raw.policy_path,
+            session_ttl: raw.session_ttl,
+            proxy: raw.proxy,
+            mode_explicit: raw.mode.is_some(),
+        }
+    }
+}
+
+impl AuthConfig {
+    /// Upgrades an unconfigured authentication default (`mode == AuthMode::None` with
+    /// `!mode_explicit`) to [`AuthMode::Local`] for remote WebUI profiles (`webui-remote` /
+    /// `--remote-bpa`), while preserving an explicit `[auth].mode` setting.
+    ///
+    /// Returns `true` when `mode` was upgraded to [`AuthMode::Local`].
+    pub fn apply_remote_webui_default(&mut self) -> bool {
+        if !self.mode_explicit && self.mode == AuthMode::None {
+            self.mode = AuthMode::Local;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             mode: AuthMode::None,
+            allow_unauthenticated_non_loopback: false,
             admin_users: Vec::new(),
             admin_groups: default_admin_groups(),
             policy_path: None,
             session_ttl: default_session_ttl(),
             proxy: ProxyAuthConfig::default(),
+            mode_explicit: false,
         }
     }
 }
@@ -497,8 +568,19 @@ fn default_socket_mode() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct GrpcAuthConfig {
-    /// Require Bearer token authentication on TCP gRPC connections.
+    /// Require Bearer token authentication on TCP gRPC connections (defaults to `true`).
+    ///
+    /// Set `enabled = false` explicitly to opt out for isolated local development environments.
     pub enabled: bool,
+
+    /// Explicit opt-in required to expose unauthenticated gRPC (`enabled = false`) on a
+    /// non-loopback bind address. Defaults to `false` (fail-closed).
+    #[serde(
+        default,
+        alias = "allow_unauthenticated_non_loopback",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub allow_unauthenticated_non_loopback: bool,
 
     /// Optional Unix Domain Socket path for local daemon-to-daemon gRPC access.
     #[serde(default, alias = "socket_path")]
@@ -520,7 +602,8 @@ pub struct GrpcAuthConfig {
 impl Default for GrpcAuthConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
+            allow_unauthenticated_non_loopback: false,
             socket_path: None,
             socket_group: None,
             socket_mode: default_socket_mode(),
@@ -1899,5 +1982,139 @@ clas = [{ name = "hf-1", type = "mercury-arq", enabled = true, peers = [{ callsi
         } else {
             panic!("expected mercury-arq");
         }
+    }
+
+    #[test]
+    fn test_fail_closed_grpc_and_auth_defaults() {
+        let def = HamConfig::default();
+        assert_eq!(def.grpc.address, SocketAddr::from(([127, 0, 0, 1], 50051)));
+        assert!(def.grpc.auth.enabled);
+        assert!(!def.grpc.auth.allow_unauthenticated_non_loopback);
+        assert_eq!(def.auth.mode, AuthMode::None);
+        assert!(!def.auth.mode_explicit);
+        assert!(!def.auth.allow_unauthenticated_non_loopback);
+
+        // Minimal TOML omitting [grpc], [grpc.auth], and [auth]
+        let minimal_toml = r#"callsign = "F4DEF""#;
+        let cfg_toml: HamConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                minimal_toml,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            cfg_toml.grpc.address,
+            SocketAddr::from(([127, 0, 0, 1], 50051))
+        );
+        assert!(cfg_toml.grpc.auth.enabled);
+        assert!(!cfg_toml.grpc.auth.allow_unauthenticated_non_loopback);
+        assert_eq!(cfg_toml.auth.mode, AuthMode::None);
+        assert!(!cfg_toml.auth.mode_explicit);
+        assert!(!cfg_toml.auth.allow_unauthenticated_non_loopback);
+
+        // Partial [grpc.auth] setting only socket-path must keep enabled = true
+        let partial_grpc_toml = r#"
+[grpc.auth]
+socket-path = "/run/dtnpm/dtnpm.sock"
+"#;
+        let cfg_partial: HamConfig = toml::from_str(partial_grpc_toml).unwrap();
+        assert!(cfg_partial.grpc.auth.enabled);
+        assert_eq!(
+            cfg_partial.grpc.auth.socket_path.as_deref(),
+            Some(Path::new("/run/dtnpm/dtnpm.sock"))
+        );
+
+        // Explicit opt-outs (kebab-case and snake_case)
+        let opt_out_toml = r#"
+[auth]
+mode = "none"
+allow-unauthenticated-non-loopback = true
+
+[grpc]
+address = "0.0.0.0:50051"
+
+[grpc.auth]
+enabled = false
+allow_unauthenticated_non_loopback = true
+"#;
+        let cfg_opt_out: HamConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                opt_out_toml,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg_opt_out.auth.mode, AuthMode::None);
+        assert!(cfg_opt_out.auth.mode_explicit);
+        assert!(cfg_opt_out.auth.allow_unauthenticated_non_loopback);
+        assert!(!cfg_opt_out.grpc.auth.enabled);
+        assert!(cfg_opt_out.grpc.auth.allow_unauthenticated_non_loopback);
+
+        // Snake-case alias on [auth] via YAML
+        let opt_out_yaml = r#"
+auth:
+  allow_unauthenticated_non_loopback: true
+grpc:
+  auth:
+    enabled: false
+    allow-unauthenticated-non-loopback: true
+"#;
+        let cfg_yaml: HamConfig = yaml_serde::from_str(opt_out_yaml).unwrap();
+        assert_eq!(cfg_yaml.auth.mode, AuthMode::None);
+        assert!(!cfg_yaml.auth.mode_explicit);
+        assert!(cfg_yaml.auth.allow_unauthenticated_non_loopback);
+        assert!(!cfg_yaml.grpc.auth.enabled);
+        assert!(cfg_yaml.grpc.auth.allow_unauthenticated_non_loopback);
+    }
+
+    #[test]
+    fn test_apply_remote_webui_default() {
+        // 1. Unconfigured [auth] -> upgrades to AuthMode::Local
+        let mut unconfigured: HamConfig = toml::from_str(r#"callsign = "F4REM""#).unwrap();
+        assert!(!unconfigured.auth.mode_explicit);
+        assert!(unconfigured.auth.apply_remote_webui_default());
+        assert_eq!(unconfigured.auth.mode, AuthMode::Local);
+
+        // 2. [auth] present without mode -> still upgrades to AuthMode::Local
+        let mut partial_auth: HamConfig = toml::from_str(
+            r#"
+[auth]
+session-ttl = "12h"
+"#,
+        )
+        .unwrap();
+        assert!(!partial_auth.auth.mode_explicit);
+        assert!(partial_auth.auth.apply_remote_webui_default());
+        assert_eq!(partial_auth.auth.mode, AuthMode::Local);
+        assert_eq!(partial_auth.auth.session_ttl, "12h");
+
+        // 3. Explicit [auth] mode = "none" -> preserved
+        let mut explicit_none: HamConfig = toml::from_str(
+            r#"
+[auth]
+mode = "none"
+"#,
+        )
+        .unwrap();
+        assert!(explicit_none.auth.mode_explicit);
+        assert!(!explicit_none.auth.apply_remote_webui_default());
+        assert_eq!(explicit_none.auth.mode, AuthMode::None);
+
+        // 4. Explicit [auth] mode = "proxy" -> preserved
+        let mut explicit_proxy: HamConfig = toml::from_str(
+            r#"
+[auth]
+mode = "proxy"
+"#,
+        )
+        .unwrap();
+        assert!(explicit_proxy.auth.mode_explicit);
+        assert!(!explicit_proxy.auth.apply_remote_webui_default());
+        assert_eq!(explicit_proxy.auth.mode, AuthMode::Proxy);
     }
 }
