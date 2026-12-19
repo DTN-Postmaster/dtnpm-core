@@ -944,53 +944,28 @@ impl HamConfig {
         }
     }
 
-    /// Atomically persists the `clas` section to the given TOML or YAML config file (`0600` `.tmp` + `rename`).
-    pub fn persist_clas_atomic(config_path: &Path, clas: &[cla::ClaConfig]) -> anyhow::Result<()> {
-        let existing = if config_path.exists() {
-            std::fs::read_to_string(config_path)?
-        } else {
-            String::new()
-        };
+    /// Shared async mutex serializing all runtime configuration file writes (`clas`, `routes`, `senml`).
+    pub fn config_write_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
 
-        let is_toml = config_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+    /// Shared blocking mutex serializing synchronous/blocking config read-modify-write cycles.
+    pub fn config_file_sync_lock() -> &'static std::sync::Mutex<()> {
+        static SYNC_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        SYNC_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
 
-        let serialized = if is_toml {
-            let mut doc: toml::Value = if existing.trim().is_empty() {
-                toml::Value::Table(toml::map::Map::new())
-            } else {
-                toml::from_str(&existing)?
-            };
-            let mut clas_json = serde_json::to_value(clas)?;
-            Self::strip_json_nulls(&mut clas_json);
-            let clas_val = toml::Value::try_from(clas_json)?;
-            if let Some(table) = doc.as_table_mut() {
-                table.insert("clas".to_string(), clas_val);
-            }
-            toml::to_string_pretty(&doc)?
-        } else {
-            let mut doc: yaml_serde::Value = if existing.trim().is_empty() {
-                yaml_serde::Value::Mapping(yaml_serde::Mapping::new())
-            } else {
-                yaml_serde::from_str(&existing)?
-            };
-            let clas_val = yaml_serde::to_value(clas)?;
-            if let yaml_serde::Value::Mapping(ref mut map) = doc {
-                map.insert(yaml_serde::Value::String("clas".to_string()), clas_val);
-            }
-            yaml_serde::to_string(&doc)?
-        };
-
+    /// Atomically writes `content` to `target_path` using a sibling `.tmp` (`0600`) -> `sync_all` -> `rename`.
+    pub fn atomic_write_file_0600(target_path: &Path, content: &str) -> anyhow::Result<()> {
         static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let file_name = config_path
+        let file_name = target_path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("dtnpm.yaml");
+            .unwrap_or("dtnpm.toml");
         let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
-        let tmp_path = config_path
+        let tmp_path = target_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
@@ -1004,14 +979,448 @@ impl HamConfig {
                 opts.mode(0o600);
             }
             let mut f = opts.open(&tmp_path)?;
-            f.write_all(serialized.as_bytes())?;
+            f.write_all(content.as_bytes())?;
             f.sync_all()?;
         }
-        if let Err(e) = std::fs::rename(&tmp_path, config_path) {
+        if let Err(e) = std::fs::rename(&tmp_path, target_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e.into());
         }
         Ok(())
+    }
+
+    /// Converts a `serde_json::Value` (with nulls already stripped) into a `toml_edit::Item`.
+    fn json_to_toml_edit_item(val: &serde_json::Value) -> anyhow::Result<toml_edit::Item> {
+        match val {
+            serde_json::Value::Array(arr) => {
+                if !arr.is_empty() && arr.iter().all(|v| v.is_object()) {
+                    let mut aot = toml_edit::ArrayOfTables::new();
+                    for elem in arr {
+                        if let toml_edit::Item::Table(t) = Self::json_to_toml_edit_item(elem)? {
+                            aot.push(t);
+                        }
+                    }
+                    Ok(toml_edit::Item::ArrayOfTables(aot))
+                } else {
+                    let mut out = toml_edit::Array::new();
+                    for elem in arr {
+                        if let Some(v) = Self::json_to_toml_edit_value(elem)? {
+                            out.push(v);
+                        }
+                    }
+                    Ok(toml_edit::Item::Value(toml_edit::Value::Array(out)))
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let mut table = toml_edit::Table::new();
+                for (k, v) in map {
+                    table.insert(k, Self::json_to_toml_edit_item(v)?);
+                }
+                Ok(toml_edit::Item::Table(table))
+            }
+            other => {
+                let v = Self::json_to_toml_edit_value(other)?
+                    .ok_or_else(|| anyhow::anyhow!("Cannot convert null JSON value to TOML"))?;
+                Ok(toml_edit::Item::Value(v))
+            }
+        }
+    }
+
+    fn json_to_toml_edit_value(
+        val: &serde_json::Value,
+    ) -> anyhow::Result<Option<toml_edit::Value>> {
+        match val {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::Bool(b) => Ok(Some(toml_edit::Value::from(*b))),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Some(toml_edit::Value::from(i)))
+                } else if let Some(u) = n.as_u64() {
+                    let i = i64::try_from(u)
+                        .map_err(|_| anyhow::anyhow!("TOML integer overflow: {u}"))?;
+                    Ok(Some(toml_edit::Value::from(i)))
+                } else if let Some(f) = n.as_f64() {
+                    Ok(Some(toml_edit::Value::from(f)))
+                } else {
+                    Err(anyhow::anyhow!("Unsupported JSON number: {n}"))
+                }
+            }
+            serde_json::Value::String(s) => Ok(Some(toml_edit::Value::from(s.as_str()))),
+            serde_json::Value::Array(arr) => {
+                let mut out = toml_edit::Array::new();
+                for elem in arr {
+                    if let Some(v) = Self::json_to_toml_edit_value(elem)? {
+                        out.push(v);
+                    }
+                }
+                Ok(Some(toml_edit::Value::Array(out)))
+            }
+            serde_json::Value::Object(map) => {
+                let mut inline = toml_edit::InlineTable::new();
+                for (k, v) in map {
+                    if let Some(tv) = Self::json_to_toml_edit_value(v)? {
+                        inline.insert(k, tv);
+                    }
+                }
+                Ok(Some(toml_edit::Value::InlineTable(inline)))
+            }
+        }
+    }
+
+    /// Patches a single top-level TOML section in-place using `toml_edit`, preserving all other
+    /// sections, comments, whitespace, and key ordering.
+    pub fn patch_toml_section_from_json(
+        existing: &str,
+        key: &str,
+        json_val: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        let mut doc: toml_edit::DocumentMut = if existing.trim().is_empty() {
+            toml_edit::DocumentMut::new()
+        } else {
+            existing.parse::<toml_edit::DocumentMut>()?
+        };
+        let mut cleaned = json_val.clone();
+        Self::strip_json_nulls(&mut cleaned);
+        let item = Self::json_to_toml_edit_item(&cleaned)?;
+        doc[key] = item;
+        Ok(doc.to_string())
+    }
+
+    /// Atomically mutates a `.toml` or legacy `.yaml` config file under `config_file_sync_lock`.
+    fn mutate_config_atomic<F, G>(config_path: &Path, toml_fn: F, yaml_fn: G) -> anyhow::Result<()>
+    where
+        F: FnOnce(&mut toml_edit::DocumentMut) -> anyhow::Result<()>,
+        G: FnOnce(&mut yaml_serde::Value) -> anyhow::Result<()>,
+    {
+        let _sync_guard = Self::config_file_sync_lock()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("config sync lock poisoned"))?;
+        let existing = std::fs::read_to_string(config_path)?;
+        let is_toml = config_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+
+        let serialized = if is_toml {
+            let mut doc = existing.parse::<toml_edit::DocumentMut>()?;
+            toml_fn(&mut doc)?;
+            doc.to_string()
+        } else {
+            tracing::warn!(
+                "Hot-writing legacy YAML config {}: comments and formatting are not preserved; migrate to config.toml for lossless persistence",
+                config_path.display()
+            );
+            let mut doc: yaml_serde::Value = yaml_serde::from_str(&existing)?;
+            yaml_fn(&mut doc)?;
+            yaml_serde::to_string(&doc)?
+        };
+
+        Self::atomic_write_file_0600(config_path, &serialized)
+    }
+
+    /// Patches only `enabled = <bool>` for `cla_name` in-place via `toml_edit` (or legacy YAML with `warn!`)
+    /// and atomically writes the config file (`0600` `.tmp` + `fsync` + `rename`).
+    pub fn patch_cla_enabled_atomic(
+        config_path: &Path,
+        cla_name: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        Self::mutate_config_atomic(
+            config_path,
+            |doc| {
+                let mut found = false;
+                if let Some(clas_item) = doc.get_mut("clas") {
+                    if let Some(aot) = clas_item.as_array_of_tables_mut() {
+                        for table in aot.iter_mut() {
+                            if table.get("name").and_then(|n| n.as_str()) == Some(cla_name) {
+                                table["enabled"] = toml_edit::value(enabled);
+                                found = true;
+                                break;
+                            }
+                        }
+                    } else if let Some(arr) = clas_item.as_array_mut() {
+                        for elem in arr.iter_mut() {
+                            if let Some(inline) = elem.as_inline_table_mut()
+                                && inline.get("name").and_then(|n| n.as_str()) == Some(cla_name)
+                            {
+                                inline.insert("enabled", toml_edit::Value::from(enabled));
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !found {
+                    anyhow::bail!("CLA '{cla_name}' not found in {}", config_path.display());
+                }
+                Ok(())
+            },
+            |doc| {
+                let mut found = false;
+                if let yaml_serde::Value::Mapping(ref mut map) = *doc
+                    && let Some(yaml_serde::Value::Sequence(seq)) =
+                        map.get_mut(yaml_serde::Value::String("clas".to_string()))
+                {
+                    for item in seq.iter_mut() {
+                        if let yaml_serde::Value::Mapping(entry) = item
+                            && entry
+                                .get(yaml_serde::Value::String("name".to_string()))
+                                .and_then(|v| v.as_str())
+                                == Some(cla_name)
+                        {
+                            entry.insert(
+                                yaml_serde::Value::String("enabled".to_string()),
+                                yaml_serde::Value::Bool(enabled),
+                            );
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if !found {
+                    anyhow::bail!("CLA '{cla_name}' not found in {}", config_path.display());
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn patch_peer_in_toml_table(
+        table: &mut dyn toml_edit::TableLike,
+        cla_name: &str,
+        peer_id: &str,
+        enabled: bool,
+    ) -> Option<bool> {
+        if table.get("name").and_then(|n| n.as_str()) != Some(cla_name) {
+            return None;
+        }
+        let cla_type = table.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if cla_type == "tcpclv4" {
+            let mut disabled: Vec<String> = table
+                .get("disabled-peers")
+                .or_else(|| table.get("disabled_peers"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if enabled {
+                disabled.retain(|p| p != peer_id);
+            } else if !disabled.iter().any(|p| p == peer_id) {
+                disabled.push(peer_id.to_string());
+            }
+            if disabled.is_empty() {
+                table.remove("disabled-peers");
+                table.remove("disabled_peers");
+            } else {
+                let mut arr = toml_edit::Array::new();
+                for d in &disabled {
+                    arr.push(d.as_str());
+                }
+                table.remove("disabled_peers");
+                table.insert("disabled-peers", toml_edit::value(arr));
+            }
+            return Some(true);
+        }
+        if let Some(peers_item) = table.get_mut("peers") {
+            if let Some(peers_aot) = peers_item.as_array_of_tables_mut() {
+                for p in peers_aot.iter_mut() {
+                    if p.get("callsign")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|c| c.eq_ignore_ascii_case(peer_id))
+                    {
+                        p["enabled"] = toml_edit::value(enabled);
+                        return Some(true);
+                    }
+                }
+            } else if let Some(peers_arr) = peers_item.as_array_mut() {
+                for elem in peers_arr.iter_mut() {
+                    if let Some(inline) = elem.as_inline_table_mut()
+                        && inline
+                            .get("callsign")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|c| c.eq_ignore_ascii_case(peer_id))
+                    {
+                        inline.insert("enabled", toml_edit::Value::from(enabled));
+                        return Some(true);
+                    }
+                }
+            }
+            return Some(false);
+        }
+        Some(false)
+    }
+
+    /// Patches a single peer's `enabled` state in-place for `cla_name` via `toml_edit` (or legacy YAML with `warn!`)
+    /// and atomically writes the config file (`0600` `.tmp` + `fsync` + `rename`).
+    pub fn patch_peer_enabled_atomic(
+        config_path: &Path,
+        cla_name: &str,
+        peer_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        Self::mutate_config_atomic(
+            config_path,
+            |doc| {
+                let mut updated = false;
+                if let Some(clas_item) = doc.get_mut("clas") {
+                    if let Some(aot) = clas_item.as_array_of_tables_mut() {
+                        for table in aot.iter_mut() {
+                            if let Some(did_update) =
+                                Self::patch_peer_in_toml_table(table, cla_name, peer_id, enabled)
+                            {
+                                updated = did_update;
+                                break;
+                            }
+                        }
+                    } else if let Some(arr) = clas_item.as_array_mut() {
+                        for elem in arr.iter_mut() {
+                            if let Some(inline) = elem.as_inline_table_mut()
+                                && let Some(did_update) = Self::patch_peer_in_toml_table(
+                                    inline, cla_name, peer_id, enabled,
+                                )
+                            {
+                                updated = did_update;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !updated {
+                    anyhow::bail!(
+                        "Peer '{peer_id}' on CLA '{cla_name}' not found in {}",
+                        config_path.display()
+                    );
+                }
+                Ok(())
+            },
+            |doc| {
+                let mut updated = false;
+                if let yaml_serde::Value::Mapping(ref mut map) = *doc
+                    && let Some(yaml_serde::Value::Sequence(seq)) =
+                        map.get_mut(yaml_serde::Value::String("clas".to_string()))
+                {
+                    for item in seq.iter_mut() {
+                        let yaml_serde::Value::Mapping(entry) = item else {
+                            continue;
+                        };
+                        if entry
+                            .get(yaml_serde::Value::String("name".to_string()))
+                            .and_then(|v| v.as_str())
+                            != Some(cla_name)
+                        {
+                            continue;
+                        }
+                        let cla_type = entry
+                            .get(yaml_serde::Value::String("type".to_string()))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if cla_type == "tcpclv4" {
+                            let key = yaml_serde::Value::String("disabled-peers".to_string());
+                            let mut disabled: Vec<String> = entry
+                                .get(&key)
+                                .and_then(|v| v.as_sequence())
+                                .map(|s| {
+                                    s.iter()
+                                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if enabled {
+                                disabled.retain(|p| p != peer_id);
+                            } else if !disabled.iter().any(|p| p == peer_id) {
+                                disabled.push(peer_id.to_string());
+                            }
+                            if disabled.is_empty() {
+                                entry.remove(&key);
+                            } else {
+                                entry.insert(
+                                    key,
+                                    yaml_serde::Value::Sequence(
+                                        disabled
+                                            .into_iter()
+                                            .map(yaml_serde::Value::String)
+                                            .collect(),
+                                    ),
+                                );
+                            }
+                            updated = true;
+                            break;
+                        } else if let Some(yaml_serde::Value::Sequence(peers_seq)) =
+                            entry.get_mut(yaml_serde::Value::String("peers".to_string()))
+                        {
+                            for p in peers_seq.iter_mut() {
+                                if let yaml_serde::Value::Mapping(pmap) = p
+                                    && pmap
+                                        .get(yaml_serde::Value::String("callsign".to_string()))
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|c| c.eq_ignore_ascii_case(peer_id))
+                                {
+                                    pmap.insert(
+                                        yaml_serde::Value::String("enabled".to_string()),
+                                        yaml_serde::Value::Bool(enabled),
+                                    );
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !updated {
+                    anyhow::bail!(
+                        "Peer '{peer_id}' on CLA '{cla_name}' not found in {}",
+                        config_path.display()
+                    );
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Atomically persists the `clas` section to the given TOML or YAML config file (`0600` `.tmp` + `rename`).
+    ///
+    /// For `.toml`, patches in-place via `toml_edit` to preserve comments and formatting.
+    /// For `.yaml`, emits a `warn!` noting that legacy YAML hot-writes do not preserve comments.
+    pub fn persist_clas_atomic(config_path: &Path, clas: &[cla::ClaConfig]) -> anyhow::Result<()> {
+        let _sync_guard = Self::config_file_sync_lock()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("config sync lock poisoned"))?;
+        let existing = if config_path.exists() {
+            std::fs::read_to_string(config_path)?
+        } else {
+            String::new()
+        };
+
+        let is_toml = config_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+
+        let serialized = if is_toml {
+            let clas_json = serde_json::to_value(clas)?;
+            Self::patch_toml_section_from_json(&existing, "clas", &clas_json)?
+        } else {
+            tracing::warn!(
+                "Hot-writing legacy YAML config {}: comments and formatting are not preserved; migrate to config.toml for lossless persistence",
+                config_path.display()
+            );
+            let mut doc: yaml_serde::Value = if existing.trim().is_empty() {
+                yaml_serde::Value::Mapping(yaml_serde::Mapping::new())
+            } else {
+                yaml_serde::from_str(&existing)?
+            };
+            let clas_val = yaml_serde::to_value(clas)?;
+            if let yaml_serde::Value::Mapping(ref mut map) = doc {
+                map.insert(yaml_serde::Value::String("clas".to_string()), clas_val);
+            }
+            yaml_serde::to_string(&doc)?
+        };
+
+        Self::atomic_write_file_0600(config_path, &serialized)
     }
 
     fn find_default_config() -> Option<PathBuf> {
@@ -1385,5 +1794,110 @@ clas:
         }
         let parsed: DummyLtp = cfg.clas[2].cla_type.parse_as("ltp").unwrap().unwrap();
         assert_eq!(parsed.engine_id, 7);
+    }
+
+    #[test]
+    fn test_toml_edit_preserves_comments_and_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"# Station main configuration
+callsign = "STATA" # Operator callsign
+
+[storage]
+# Keep SQLite in fast SSD
+path = "/var/lib/dtnpm"
+
+[[clas]]
+# VHF APRS link
+name = "vhf-1"
+type = "hqfbp"
+enabled = true
+
+[[clas]]
+# HF Mercury link
+name = "hf-1"
+type = "mercury-arq"
+enabled = true
+
+[[clas.peers]]
+# Keep peer disabled across CLA maintenance
+callsign = "STATB"
+enabled = false
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        HamConfig::patch_cla_enabled_atomic(&path, "hf-1", false).unwrap();
+        let after_disable = std::fs::read_to_string(&path).unwrap();
+        assert!(after_disable.contains("# Station main configuration"));
+        assert!(after_disable.contains("# Operator callsign"));
+        assert!(after_disable.contains("# Keep SQLite in fast SSD"));
+        assert!(after_disable.contains("# VHF APRS link"));
+        assert!(after_disable.contains("# HF Mercury link"));
+        assert!(after_disable.contains("# Keep peer disabled across CLA maintenance"));
+
+        let parsed = HamConfig::load(Some(&path)).unwrap();
+        let hf = parsed.clas.iter().find(|c| c.name == "hf-1").unwrap();
+        assert!(!hf.enabled);
+        if let cla::ClaType::MercuryArq(m) = &hf.cla_type {
+            assert!(!m.peers[0].enabled);
+        } else {
+            panic!("expected mercury-arq");
+        }
+
+        // Also verify persist_clas_atomic preserves non-clas comments and sections.
+        let mut clas = parsed.clas.clone();
+        clas[0].enabled = false;
+        HamConfig::persist_clas_atomic(&path, &clas).unwrap();
+        let after_persist = std::fs::read_to_string(&path).unwrap();
+        assert!(after_persist.contains("# Station main configuration"));
+        assert!(after_persist.contains("# Operator callsign"));
+        assert!(after_persist.contains("# Keep SQLite in fast SSD"));
+    }
+
+    #[test]
+    fn test_patch_peer_enabled_atomic_tcpclv4_roundtrips_kebab_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"# TCPCL peer disable test
+callsign = "STATA"
+
+[[clas]]
+name = "tcp-1"
+type = "tcpclv4"
+enabled = true
+peers = ["10.0.0.2:4556"]
+"#;
+        std::fs::write(&path, original).unwrap();
+        HamConfig::patch_peer_enabled_atomic(&path, "tcp-1", "10.0.0.2:4556", false).unwrap();
+        let reloaded = HamConfig::load(Some(&path)).unwrap();
+        if let cla::ClaType::TcpClv4(t) = &reloaded.clas[0].cla_type {
+            assert_eq!(t.disabled_peers, vec!["10.0.0.2:4556".to_string()]);
+        } else {
+            panic!("expected tcpclv4");
+        }
+        HamConfig::patch_peer_enabled_atomic(&path, "tcp-1", "10.0.0.2:4556", true).unwrap();
+        let reloaded2 = HamConfig::load(Some(&path)).unwrap();
+        if let cla::ClaType::TcpClv4(t) = &reloaded2.clas[0].cla_type {
+            assert!(t.disabled_peers.is_empty());
+        } else {
+            panic!("expected tcpclv4");
+        }
+    }
+
+    #[test]
+    fn test_patch_peer_enabled_atomic_inline_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"callsign = "STATA"
+clas = [{ name = "hf-1", type = "mercury-arq", enabled = true, peers = [{ callsign = "STATB", enabled = true }] }]
+"#;
+        std::fs::write(&path, original).unwrap();
+        HamConfig::patch_peer_enabled_atomic(&path, "hf-1", "STATB", false).unwrap();
+        let reloaded = HamConfig::load(Some(&path)).unwrap();
+        if let cla::ClaType::MercuryArq(m) = &reloaded.clas[0].cla_type {
+            assert!(!m.peers[0].enabled);
+        } else {
+            panic!("expected mercury-arq");
+        }
     }
 }

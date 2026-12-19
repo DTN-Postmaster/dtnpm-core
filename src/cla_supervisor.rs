@@ -332,6 +332,21 @@ pub trait ClaRuntimeHandle: Send + Sync {
         Ok(())
     }
 
+    /// Runtime-only pause (`PAUSED_BY_USER`): immediately aborts active TX/sessions and silences inbound.
+    async fn pause(&self) -> Result<(), String> {
+        self.abort().await
+    }
+
+    /// Persisted disable (`DISABLED`): immediately aborts active TX/sessions and silences inbound in-place.
+    async fn disable(&self) -> Result<(), String> {
+        self.pause().await
+    }
+
+    /// Persisted enable: restores runtime readiness in-place without reinstantiating.
+    async fn enable(&self) -> Result<(), String> {
+        self.resume().await
+    }
+
     async fn resume(&self) -> Result<(), String> {
         Ok(())
     }
@@ -357,12 +372,14 @@ pub struct ClaBuiltRuntime {
     pub init: ClaInit,
     pub runtime_handle: Arc<dyn ClaRuntimeHandle>,
     pub coordinator_cmd: Option<tokio::sync::mpsc::Sender<crate::coordinator::CoordinatorCommand>>,
+    pub coordinator_cmds: Vec<tokio::sync::mpsc::Sender<crate::coordinator::CoordinatorCommand>>,
     pub coordinator_status:
         Option<tokio::sync::watch::Receiver<crate::coordinator::CoordinatorWindowStatus>>,
     pub modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_rx: Option<tokio::sync::watch::Receiver<CatTelemetrySnapshot>>,
     pub cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+    pub lifecycle_gate: Option<Arc<crate::cla_observer::ClaLifecycleGate>>,
     pub initial_error: Option<String>,
 }
 
@@ -996,7 +1013,13 @@ impl ModemProcessSupervisor {
         let handle = tokio::spawn(async move {
             let mut current_child = child;
             let mut started_at = std::time::Instant::now();
-            let mut backoff_secs = 1u64;
+            let mut backoff = crate::backoff::ExponentialBackoff::new(
+                crate::backoff::BackoffConfig::with_bounds(
+                    Duration::from_secs(1),
+                    Duration::from_secs(30),
+                    config.max_retries,
+                ),
+            );
 
             loop {
                 let exit_res = tokio::select! {
@@ -1045,11 +1068,21 @@ impl ModemProcessSupervisor {
                     break;
                 }
                 if started_at.elapsed() > Duration::from_secs(30) {
-                    backoff_secs = 1;
+                    backoff.reset();
                 }
+                let Some(delay) = backoff.next_delay() else {
+                    console
+                        .push(
+                            &cla_name,
+                            &log_tag,
+                            format!("{log_tag} reached max_retries; stopping auto-restart"),
+                        )
+                        .await;
+                    break;
+                };
 
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                     _ = stop_rx.changed() => {
                         if *stop_rx.borrow() {
                             break;
@@ -1059,7 +1092,6 @@ impl ModemProcessSupervisor {
                 if *stop_rx.borrow() {
                     break;
                 }
-                backoff_secs = (backoff_secs * 2).min(30);
 
                 if let Some(addr) = probe_addr
                     && tcp_addr_reachable(addr, Duration::from_millis(500)).await
@@ -1171,7 +1203,8 @@ pub fn recommended_quick_action(state: ClaOperationalState) -> &'static str {
         ClaOperationalState::IdleScheduled
         | ClaOperationalState::IdleManual
         | ClaOperationalState::Listening => "open_window",
-        ClaOperationalState::PausedByUser | ClaOperationalState::Disabled => "resume",
+        ClaOperationalState::PausedByUser => "resume",
+        ClaOperationalState::Disabled => "enable",
         ClaOperationalState::Error => "restart_modem",
     }
 }
@@ -1196,7 +1229,9 @@ mod tests {
             schedule: Some(ScheduleConfig::Recurring {
                 cron: "*/15 * * * *".to_string(),
                 duration: Duration::from_secs(60),
+                max_retries: None,
             }),
+            max_retries: None,
             aliases: vec!["40m".to_string()],
             modem_process: None,
             cat_control: None,
@@ -1217,6 +1252,7 @@ mod tests {
             args: Vec::new(),
             working_dir: None,
             auto_restart: false,
+            max_retries: None,
         };
         assert!(validate_modem_process_config(&mk("direwolf")).is_ok());
         assert!(validate_modem_process_config(&mk("/usr/bin/direwolf")).is_ok());
@@ -1237,6 +1273,7 @@ mod tests {
             args: Vec::new(),
             working_dir: None,
             auto_restart: false,
+            max_retries: None,
         };
         let policy = ProcessPolicyConfig {
             allowed_dirs: vec![std::path::PathBuf::from("/opt/hamradio/bin")],
@@ -1307,6 +1344,7 @@ mod tests {
             }),
             policy: None,
             schedule: None,
+            max_retries: None,
             aliases: Vec::new(),
             modem_process: None,
             cat_control: None,
@@ -1330,6 +1368,7 @@ mod tests {
                 args: Vec::new(),
                 working_dir: None,
                 auto_restart: false,
+                max_retries: None,
             },
             console.clone(),
             ProcessPolicyConfig::default(),
@@ -1389,6 +1428,7 @@ mod tests {
             args: Vec::new(),
             working_dir: None,
             auto_restart: false,
+            max_retries: None,
         };
 
         let res = validate_managed_process_config(&cfg, &policy, ConfigTrustSource::LocalFile);

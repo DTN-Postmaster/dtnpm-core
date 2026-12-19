@@ -5,6 +5,7 @@
 //! configuration types, contact scheduling, and service/route management.
 
 pub mod atlas;
+pub mod backoff;
 pub mod basket;
 pub mod bpa_client;
 pub mod bundle_inspector;

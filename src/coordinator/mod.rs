@@ -3,17 +3,20 @@
 pub mod cron;
 pub mod endpoint;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{debug, error, info, warn};
 
 use hardy_async::CancellationToken;
 use hardy_bpv7::eid::NodeId;
+
+use crate::backoff::{BackoffConfig, ExponentialBackoff};
 
 use self::cron::CronExpr;
 pub use self::endpoint::ContactExecutionEndpoint;
@@ -37,6 +40,7 @@ pub struct ContactTarget {
     pub node_id: Option<NodeId>,
     pub schedule: ContactSchedule,
     pub grace_period: Duration,
+    pub backoff: BackoffConfig,
 }
 
 /// Runtime commands for controlling an active [`ContactCoordinator`].
@@ -46,7 +50,11 @@ pub enum CoordinatorCommand {
     PauseByUser,
     /// Resume scheduled windows from `PAUSED_BY_USER`.
     Resume,
-    /// Trigger an immediate opportunistic contact window without modifying YAML.
+    /// Disable coordinator (`DISABLED`, persisted).
+    Disable,
+    /// Enable coordinator from `DISABLED`.
+    Enable,
+    /// Trigger an immediate opportunistic contact window without modifying config.
     OpenOpportunisticWindow {
         callsign: Option<String>,
         duration: Duration,
@@ -65,6 +73,17 @@ pub struct CoordinatorWindowStatus {
     pub grace_remaining_sec: Option<u64>,
     pub next_window_utc: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowStopReason {
+    Completed,
+    Paused,
+    Disabled,
+    Cancelled,
+}
+
+type ScheduledSlot<'a> = (usize, &'a ContactTarget, OffsetDateTime, Duration);
+type ScheduleEval<'a> = (Option<ScheduledSlot<'a>>, Option<ScheduledSlot<'a>>);
 
 /// Coordinates contact schedules and drives the execution endpoint.
 pub struct ContactCoordinator {
@@ -112,6 +131,227 @@ impl ContactCoordinator {
         self.status_rx.clone()
     }
 
+    /// Runs a single bounded contact window (scheduled or opportunistic) with jittered exponential
+    /// backoff on failed `start_contact` attempts, stopping on window expiry, `max_retries`,
+    /// `PauseByUser`, `Disable`, or cancellation.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_window_with_backoff(
+        endpoint: &Arc<dyn ContactExecutionEndpoint>,
+        cmd_rx: &mut mpsc::Receiver<CoordinatorCommand>,
+        status_tx: &watch::Sender<CoordinatorWindowStatus>,
+        cancel: &CancellationToken,
+        callsign: &str,
+        node_id: Option<&NodeId>,
+        duration: Duration,
+        grace_period: Duration,
+        backoff_cfg: BackoffConfig,
+        mode: &str,
+    ) -> WindowStopReason {
+        let deadline = Instant::now() + duration;
+        let mut backoff = ExponentialBackoff::new(backoff_cfg);
+
+        loop {
+            let now_inst = Instant::now();
+            if now_inst >= deadline {
+                return WindowStopReason::Completed;
+            }
+
+            match endpoint.start_contact(callsign, node_id).await {
+                Ok(()) => {
+                    backoff.reset();
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = status_tx.send(CoordinatorWindowStatus {
+                        mode: mode.to_string(),
+                        active_peer: Some(callsign.to_string()),
+                        remaining_sec: Some(remaining.as_secs()),
+                        ..Default::default()
+                    });
+
+                    loop {
+                        tokio::select! {
+                            _ = sleep_until(deadline) => {
+                                if !grace_period.is_zero() && endpoint.is_active().await {
+                                    let _ = status_tx.send(CoordinatorWindowStatus {
+                                        mode: mode.to_string(),
+                                        draining: true,
+                                        active_peer: Some(callsign.to_string()),
+                                        grace_remaining_sec: Some(grace_period.as_secs()),
+                                        ..Default::default()
+                                    });
+                                    tokio::select! {
+                                        _ = sleep(grace_period) => {}
+                                        cmd = cmd_rx.recv() => {
+                                            match cmd {
+                                                Some(CoordinatorCommand::PauseByUser) => {
+                                                    backoff.reset();
+                                                    let _ = endpoint.end_contact(callsign).await;
+                                                    return WindowStopReason::Paused;
+                                                }
+                                                Some(CoordinatorCommand::Disable) => {
+                                                    backoff.reset();
+                                                    let _ = endpoint.end_contact(callsign).await;
+                                                    return WindowStopReason::Disabled;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        _ = cancel.cancelled() => {
+                                            let _ = endpoint.end_contact(callsign).await;
+                                            return WindowStopReason::Cancelled;
+                                        }
+                                    }
+                                }
+                                if let Err(err) = endpoint.end_contact(callsign).await {
+                                    warn!("error during contact teardown with {callsign}: {err}");
+                                }
+                                return WindowStopReason::Completed;
+                            }
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    Some(CoordinatorCommand::PauseByUser) => {
+                                        backoff.reset();
+                                        let _ = endpoint.end_contact(callsign).await;
+                                        return WindowStopReason::Paused;
+                                    }
+                                    Some(CoordinatorCommand::Disable) => {
+                                        backoff.reset();
+                                        let _ = endpoint.end_contact(callsign).await;
+                                        return WindowStopReason::Disabled;
+                                    }
+                                    Some(CoordinatorCommand::Resume)
+                                    | Some(CoordinatorCommand::Enable)
+                                    | Some(CoordinatorCommand::OpenOpportunisticWindow { .. }) => {
+                                        // Window is already active; keep holding until deadline.
+                                    }
+                                    None => {
+                                        let _ = endpoint.end_contact(callsign).await;
+                                        return WindowStopReason::Cancelled;
+                                    }
+                                }
+                            }
+                            _ = cancel.cancelled() => {
+                                let _ = endpoint.end_contact(callsign).await;
+                                return WindowStopReason::Cancelled;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    error!("failed to start contact with {callsign}: {err}");
+                    let Some(delay) = backoff.next_delay() else {
+                        warn!(
+                            "contact with {callsign} reached max_retries ({}); closing window",
+                            backoff.attempts()
+                        );
+                        return WindowStopReason::Completed;
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return WindowStopReason::Completed;
+                    }
+                    let wait_until = Instant::now() + delay.min(remaining);
+                    tokio::select! {
+                        _ = sleep_until(wait_until) => {
+                            if Instant::now() >= deadline {
+                                return WindowStopReason::Completed;
+                            }
+                        }
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(CoordinatorCommand::PauseByUser) => {
+                                    backoff.reset();
+                                    return WindowStopReason::Paused;
+                                }
+                                Some(CoordinatorCommand::Disable) => {
+                                    backoff.reset();
+                                    return WindowStopReason::Disabled;
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ = cancel.cancelled() => {
+                            return WindowStopReason::Cancelled;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates all targets at `now`: returns an active in-progress window (mid-window catch-up)
+    /// if any, or the earliest upcoming window start.
+    fn evaluate_schedule<'a>(
+        targets: &'a [ContactTarget],
+        now: OffsetDateTime,
+        handled_starts: &HashMap<usize, OffsetDateTime>,
+    ) -> ScheduleEval<'a> {
+        let mut active_catchup: Option<(usize, &'a ContactTarget, OffsetDateTime, Duration)> = None;
+        let mut next_target: Option<(usize, &'a ContactTarget, OffsetDateTime, Duration)> = None;
+
+        for (idx, target) in targets.iter().enumerate() {
+            match &target.schedule {
+                ContactSchedule::Recurring { cron, duration } => {
+                    if let Some(prev_start) = cron.prev_before(now)
+                        && let Ok(dur_time) = time::Duration::try_from(*duration)
+                    {
+                        let prev_end = prev_start + dur_time;
+                        if prev_start <= now
+                            && now < prev_end
+                            && handled_starts.get(&idx).copied() != Some(prev_start)
+                        {
+                            let remaining = (prev_end - now).try_into().unwrap_or(Duration::ZERO);
+                            if !remaining.is_zero()
+                                && active_catchup
+                                    .as_ref()
+                                    .is_none_or(|(_, _, s, _)| prev_start < *s)
+                            {
+                                active_catchup = Some((idx, target, prev_start, remaining));
+                            }
+                        }
+                    }
+                    if let Some(next_start) = cron.next_after(now)
+                        && next_target
+                            .as_ref()
+                            .is_none_or(|(_, _, t, _)| next_start < *t)
+                    {
+                        next_target = Some((idx, target, next_start, *duration));
+                    }
+                }
+                ContactSchedule::OneShot { start, end } => {
+                    let effective_start = start.unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                    if effective_start <= now
+                        && let Some(e) = end
+                        && now < *e
+                        && handled_starts.get(&idx).copied() != Some(effective_start)
+                    {
+                        let remaining = (*e - now).try_into().unwrap_or(Duration::ZERO);
+                        if !remaining.is_zero()
+                            && active_catchup
+                                .as_ref()
+                                .is_none_or(|(_, _, s, _)| effective_start < *s)
+                        {
+                            active_catchup = Some((idx, target, effective_start, remaining));
+                        }
+                    }
+                    if let Some(s) = start
+                        && *s > now
+                    {
+                        let dur = if let Some(e) = end {
+                            (*e - *s).try_into().unwrap_or(Duration::from_secs(60))
+                        } else {
+                            Duration::from_secs(180)
+                        };
+                        if next_target.as_ref().is_none_or(|(_, _, t, _)| *s < *t) {
+                            next_target = Some((idx, target, *s, dur));
+                        }
+                    }
+                }
+            }
+        }
+
+        (active_catchup, next_target)
+    }
+
     /// Spawns the coordinator loop in a background task using the given cancellation token.
     pub fn spawn(mut self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -120,11 +360,18 @@ impl ContactCoordinator {
                 self.targets.len()
             );
 
-            let mut suspended = false;
+            let mut paused = false;
+            let mut disabled = false;
+            let mut handled_starts: HashMap<usize, OffsetDateTime> = HashMap::new();
+
             loop {
-                if suspended {
+                if paused || disabled {
                     let _ = self.status_tx.send(CoordinatorWindowStatus {
-                        mode: "scheduled".to_string(),
+                        mode: if self.targets.is_empty() {
+                            "manual".to_string()
+                        } else {
+                            "scheduled".to_string()
+                        },
                         suspended: true,
                         ..Default::default()
                     });
@@ -133,37 +380,21 @@ impl ContactCoordinator {
                         cmd = self.cmd_rx.recv() => {
                             match cmd {
                                 Some(CoordinatorCommand::Resume) => {
-                                    suspended = false;
+                                    paused = false;
                                 }
-                                Some(CoordinatorCommand::OpenOpportunisticWindow { callsign, duration, .. }) => {
-                                    let target_call = callsign.unwrap_or_else(|| {
-                                        self.targets.first().map_or_else(|| "ALL".to_string(), |t| t.callsign.clone())
-                                    });
-                                    let _ = self.status_tx.send(CoordinatorWindowStatus {
-                                        mode: "opportunistic".to_string(),
-                                        suspended: true,
-                                        active_peer: Some(target_call.clone()),
-                                        remaining_sec: Some(duration.as_secs()),
-                                        ..Default::default()
-                                    });
-                                    if self.endpoint.start_contact(&target_call, None).await.is_ok() {
-                                        tokio::select! {
-                                            _ = sleep(duration) => {
-                                                let _ = self.endpoint.end_contact(&target_call).await;
-                                            }
-                                            cmd = self.cmd_rx.recv() => {
-                                                if let Some(CoordinatorCommand::PauseByUser) = cmd {
-                                                    let _ = self.endpoint.end_contact(&target_call).await;
-                                                }
-                                            }
-                                            _ = cancel.cancelled() => {
-                                                let _ = self.endpoint.end_contact(&target_call).await;
-                                                break;
-                                            }
-                                        }
-                                    }
+                                Some(CoordinatorCommand::Enable) => {
+                                    disabled = false;
                                 }
-                                _ => {}
+                                Some(CoordinatorCommand::Disable) => {
+                                    disabled = true;
+                                }
+                                Some(CoordinatorCommand::PauseByUser) => {
+                                    paused = true;
+                                }
+                                Some(CoordinatorCommand::OpenOpportunisticWindow { .. }) => {
+                                    warn!("ignoring OpenOpportunisticWindow while coordinator is paused or disabled");
+                                }
+                                None => break,
                             }
                         }
                     }
@@ -171,35 +402,38 @@ impl ContactCoordinator {
                 }
 
                 let now = OffsetDateTime::now_utc();
-                let mut next_target: Option<(&ContactTarget, OffsetDateTime, Duration)> = None;
+                let (active_catchup, next_target) =
+                    Self::evaluate_schedule(&self.targets, now, &handled_starts);
 
-                for target in &self.targets {
-                    match &target.schedule {
-                        ContactSchedule::Recurring { cron, duration } => {
-                            if let Some(next_start) = cron.next_after(now)
-                                && next_target.as_ref().is_none_or(|(_, t, _)| next_start < *t)
-                            {
-                                next_target = Some((target, next_start, *duration));
-                            }
-                        }
-                        ContactSchedule::OneShot { start, end } => {
-                            if let Some(s) = start
-                                && *s > now
-                            {
-                                let dur = if let Some(e) = end {
-                                    (*e - *s).try_into().unwrap_or(Duration::from_secs(60))
-                                } else {
-                                    Duration::from_secs(180)
-                                };
-                                if next_target.as_ref().is_none_or(|(_, t, _)| *s < *t) {
-                                    next_target = Some((target, *s, dur));
-                                }
-                            }
-                        }
+                if let Some((idx, target, window_start, remaining)) = active_catchup {
+                    info!(
+                        "mid-window catch-up for {}: joining active contact window (remaining={:?})",
+                        target.callsign, remaining
+                    );
+                    handled_starts.insert(idx, window_start);
+                    match Self::run_window_with_backoff(
+                        &self.endpoint,
+                        &mut self.cmd_rx,
+                        &self.status_tx,
+                        &cancel,
+                        &target.callsign,
+                        target.node_id.as_ref(),
+                        remaining,
+                        target.grace_period,
+                        target.backoff,
+                        "scheduled",
+                    )
+                    .await
+                    {
+                        WindowStopReason::Completed => {}
+                        WindowStopReason::Paused => paused = true,
+                        WindowStopReason::Disabled => disabled = true,
+                        WindowStopReason::Cancelled => break,
                     }
+                    continue;
                 }
 
-                let Some((target, next_start, duration)) = next_target else {
+                let Some((idx, target, next_start, duration)) = next_target else {
                     let _ = self.status_tx.send(CoordinatorWindowStatus {
                         mode: "manual".to_string(),
                         ..Default::default()
@@ -208,29 +442,34 @@ impl ContactCoordinator {
                         _ = cancel.cancelled() => break,
                         cmd = self.cmd_rx.recv() => {
                             match cmd {
-                                Some(CoordinatorCommand::PauseByUser) => suspended = true,
+                                Some(CoordinatorCommand::PauseByUser) => paused = true,
+                                Some(CoordinatorCommand::Disable) => disabled = true,
+                                Some(CoordinatorCommand::Enable) => disabled = false,
+                                Some(CoordinatorCommand::Resume) => paused = false,
                                 Some(CoordinatorCommand::OpenOpportunisticWindow { callsign, duration, .. }) => {
                                     let target_call = callsign.unwrap_or_else(|| {
                                         self.targets.first().map_or_else(|| "ALL".to_string(), |t| t.callsign.clone())
                                     });
-                                    if self.endpoint.start_contact(&target_call, None).await.is_ok() {
-                                        tokio::select! {
-                                            _ = sleep(duration) => {
-                                                let _ = self.endpoint.end_contact(&target_call).await;
-                                            }
-                                            cmd = self.cmd_rx.recv() => {
-                                                if let Some(CoordinatorCommand::PauseByUser) = cmd {
-                                                    let _ = self.endpoint.end_contact(&target_call).await;
-                                                }
-                                            }
-                                            _ = cancel.cancelled() => {
-                                                let _ = self.endpoint.end_contact(&target_call).await;
-                                                break;
-                                            }
-                                        }
+                                    let backoff_cfg = self.targets.first().map_or_else(BackoffConfig::default, |t| t.backoff);
+                                    match Self::run_window_with_backoff(
+                                        &self.endpoint,
+                                        &mut self.cmd_rx,
+                                        &self.status_tx,
+                                        &cancel,
+                                        &target_call,
+                                        None,
+                                        duration,
+                                        Duration::ZERO,
+                                        backoff_cfg,
+                                        "opportunistic",
+                                    ).await {
+                                        WindowStopReason::Completed => {}
+                                        WindowStopReason::Paused => paused = true,
+                                        WindowStopReason::Disabled => disabled = true,
+                                        WindowStopReason::Cancelled => break,
                                     }
                                 }
-                                _ => {}
+                                None => break,
                             }
                         }
                     }
@@ -256,86 +495,55 @@ impl ContactCoordinator {
                 tokio::select! {
                     cmd = self.cmd_rx.recv() => {
                         match cmd {
-                            Some(CoordinatorCommand::PauseByUser) => {
-                                suspended = true;
-                            }
+                            Some(CoordinatorCommand::PauseByUser) => paused = true,
+                            Some(CoordinatorCommand::Disable) => disabled = true,
+                            Some(CoordinatorCommand::Enable) => disabled = false,
+                            Some(CoordinatorCommand::Resume) => paused = false,
                             Some(CoordinatorCommand::OpenOpportunisticWindow { callsign, duration, .. }) => {
                                 let target_call = callsign.unwrap_or_else(|| target.callsign.clone());
-                                if self.endpoint.start_contact(&target_call, None).await.is_ok() {
-                                    tokio::select! {
-                                        _ = sleep(duration) => {
-                                            let _ = self.endpoint.end_contact(&target_call).await;
-                                        }
-                                        cmd2 = self.cmd_rx.recv() => {
-                                            if let Some(CoordinatorCommand::PauseByUser) = cmd2 {
-                                                suspended = true;
-                                            }
-                                            let _ = self.endpoint.end_contact(&target_call).await;
-                                        }
-                                        _ = cancel.cancelled() => {
-                                            let _ = self.endpoint.end_contact(&target_call).await;
-                                            break;
-                                        }
-                                    }
+                                match Self::run_window_with_backoff(
+                                    &self.endpoint,
+                                    &mut self.cmd_rx,
+                                    &self.status_tx,
+                                    &cancel,
+                                    &target_call,
+                                    None,
+                                    duration,
+                                    Duration::ZERO,
+                                    target.backoff,
+                                    "opportunistic",
+                                ).await {
+                                    WindowStopReason::Completed => {}
+                                    WindowStopReason::Paused => paused = true,
+                                    WindowStopReason::Disabled => disabled = true,
+                                    WindowStopReason::Cancelled => break,
                                 }
                             }
-                            _ => {}
+                            None => break,
                         }
-                        continue;
                     }
                     _ = sleep(delay) => {
                         info!(
                             "contact window opened for {}: initiating contact (duration={:?})",
                             target.callsign, duration
                         );
-                        if let Err(err) = self.endpoint.start_contact(&target.callsign, target.node_id.as_ref()).await {
-                            error!("failed to start contact with {}: {err}", target.callsign);
-                            tokio::select! {
-                                _ = sleep(Duration::from_secs(1)) => {}
-                                _ = cancel.cancelled() => break,
-                            }
-                        } else {
-                            let _ = self.status_tx.send(CoordinatorWindowStatus {
-                                mode: "scheduled".to_string(),
-                                active_peer: Some(target.callsign.clone()),
-                                remaining_sec: Some(duration.as_secs()),
-                                ..Default::default()
-                            });
-                            tokio::select! {
-                                _ = sleep(duration) => {
-                                    if !target.grace_period.is_zero() && self.endpoint.is_active().await {
-                                        let _ = self.status_tx.send(CoordinatorWindowStatus {
-                                            mode: "scheduled".to_string(),
-                                            draining: true,
-                                            active_peer: Some(target.callsign.clone()),
-                                            grace_remaining_sec: Some(target.grace_period.as_secs()),
-                                            ..Default::default()
-                                        });
-                                        tokio::select! {
-                                            _ = sleep(target.grace_period) => {}
-                                            cmd2 = self.cmd_rx.recv() => {
-                                                if let Some(CoordinatorCommand::PauseByUser) = cmd2 {
-                                                    suspended = true;
-                                                }
-                                            }
-                                            _ = cancel.cancelled() => {}
-                                        }
-                                    }
-                                    if let Err(err) = self.endpoint.end_contact(&target.callsign).await {
-                                        warn!("error during contact teardown with {}: {err}", target.callsign);
-                                    }
-                                }
-                                cmd = self.cmd_rx.recv() => {
-                                    if let Some(CoordinatorCommand::PauseByUser) = cmd {
-                                        suspended = true;
-                                        let _ = self.endpoint.end_contact(&target.callsign).await;
-                                    }
-                                }
-                                _ = cancel.cancelled() => {
-                                    let _ = self.endpoint.end_contact(&target.callsign).await;
-                                    break;
-                                }
-                            }
+                        handled_starts.insert(idx, next_start);
+                        match Self::run_window_with_backoff(
+                            &self.endpoint,
+                            &mut self.cmd_rx,
+                            &self.status_tx,
+                            &cancel,
+                            &target.callsign,
+                            target.node_id.as_ref(),
+                            duration,
+                            target.grace_period,
+                            target.backoff,
+                            "scheduled",
+                        ).await {
+                            WindowStopReason::Completed => {}
+                            WindowStopReason::Paused => paused = true,
+                            WindowStopReason::Disabled => disabled = true,
+                            WindowStopReason::Cancelled => break,
                         }
                     }
                     _ = cancel.cancelled() => {
@@ -345,5 +553,169 @@ impl ContactCoordinator {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hardy_async::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockEndpoint {
+        fail_until_attempt: AtomicUsize,
+        start_calls: AtomicUsize,
+        end_calls: AtomicUsize,
+        active: AtomicBool,
+    }
+
+    impl MockEndpoint {
+        fn new(fail_until: usize) -> Arc<Self> {
+            Arc::new(Self {
+                fail_until_attempt: AtomicUsize::new(fail_until),
+                start_calls: AtomicUsize::new(0),
+                end_calls: AtomicUsize::new(0),
+                active: AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ContactExecutionEndpoint for MockEndpoint {
+        async fn start_contact(
+            &self,
+            _callsign: &str,
+            _node_id: Option<&NodeId>,
+        ) -> Result<(), String> {
+            let n = self.start_calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_until_attempt.load(Ordering::SeqCst) {
+                return Err(format!("simulated dial failure #{n}"));
+            }
+            self.active.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn end_contact(&self, _callsign: &str) -> Result<(), String> {
+            self.end_calls.fetch_add(1, Ordering::SeqCst);
+            self.active.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn is_active(&self) -> bool {
+            self.active.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mid_window_catchup_oneshot_joins_remaining_window() {
+        let ep = MockEndpoint::new(0);
+        let now = OffsetDateTime::now_utc();
+        let target = ContactTarget {
+            callsign: "STATB".to_string(),
+            node_id: None,
+            schedule: ContactSchedule::OneShot {
+                start: Some(now - time::Duration::seconds(5)),
+                end: Some(now + time::Duration::milliseconds(200)),
+            },
+            grace_period: Duration::ZERO,
+            backoff: BackoffConfig::with_bounds(
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+                None,
+            ),
+        };
+        let coord = ContactCoordinator::new(ep.clone(), vec![target]);
+        let cancel = CancellationToken::new();
+        let handle = coord.spawn(cancel.clone());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(ep.start_calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ep.end_calls.load(Ordering::SeqCst) >= 1);
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn test_opportunistic_window_retries_with_backoff_and_respects_pause() {
+        let ep = MockEndpoint::new(2); // Fails twice, succeeds on 3rd try
+        let far_future = OffsetDateTime::now_utc() + time::Duration::hours(24);
+        let target = ContactTarget {
+            callsign: "STATB".to_string(),
+            node_id: None,
+            schedule: ContactSchedule::OneShot {
+                start: Some(far_future),
+                end: Some(far_future + time::Duration::minutes(5)),
+            },
+            grace_period: Duration::ZERO,
+            backoff: BackoffConfig::with_bounds(
+                Duration::from_millis(15),
+                Duration::from_millis(30),
+                None,
+            ),
+        };
+        let coord = ContactCoordinator::new(ep.clone(), vec![target]);
+        let cmd = coord.control_handle();
+        let cancel = CancellationToken::new();
+        let handle = coord.spawn(cancel.clone());
+
+        cmd.send(CoordinatorCommand::OpenOpportunisticWindow {
+            callsign: Some("STATB".to_string()),
+            duration: Duration::from_millis(300),
+            until_drained: false,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(ep.start_calls.load(Ordering::SeqCst), 3);
+
+        // Verify PauseByUser blocks OpenOpportunisticWindow:
+        cmd.send(CoordinatorCommand::PauseByUser).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let calls_before = ep.start_calls.load(Ordering::SeqCst);
+        cmd.send(CoordinatorCommand::OpenOpportunisticWindow {
+            callsign: Some("STATB".to_string()),
+            duration: Duration::from_millis(100),
+            until_drained: false,
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(ep.start_calls.load(Ordering::SeqCst), calls_before);
+
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn test_window_backoff_max_retries_and_window_expiry() {
+        let ep = MockEndpoint::new(100);
+        let now = OffsetDateTime::now_utc();
+        let target = ContactTarget {
+            callsign: "STATB".to_string(),
+            node_id: None,
+            schedule: ContactSchedule::OneShot {
+                start: Some(now - time::Duration::seconds(1)),
+                end: Some(now + time::Duration::milliseconds(250)),
+            },
+            grace_period: Duration::ZERO,
+            backoff: BackoffConfig::with_bounds(
+                Duration::from_millis(15),
+                Duration::from_millis(30),
+                Some(2),
+            ),
+        };
+        let coord = ContactCoordinator::new(ep.clone(), vec![target]);
+        let cancel = CancellationToken::new();
+        let handle = coord.spawn(cancel.clone());
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // 1 initial attempt + 2 retries = 3 total start_contact calls, then stopped by max_retries.
+        assert_eq!(ep.start_calls.load(Ordering::SeqCst), 3);
+
+        cancel.cancel();
+        let _ = handle.await;
     }
 }

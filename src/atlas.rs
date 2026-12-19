@@ -648,11 +648,11 @@ fn schedule_summary(
     cla_type: &str,
 ) -> (AtlasContactSchedule, Option<String>) {
     match sched {
-        Some(ScheduleConfig::Recurring { cron, duration }) => (
+        Some(ScheduleConfig::Recurring { cron, duration, .. }) => (
             AtlasContactSchedule::Recurring,
             Some(format!("{cron} ({})", format_duration(*duration))),
         ),
-        Some(ScheduleConfig::OneShot { start, end }) => {
+        Some(ScheduleConfig::OneShot { start, end, .. }) => {
             let expr = match (start, end) {
                 (Some(s), Some(e)) => format!("{s}..{e}"),
                 (Some(s), None) => format!("{s}.."),
@@ -1841,13 +1841,16 @@ mod tests {
             cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
                 peers: vec![MercuryPeerHamConfig {
                     callsign: "VA3NB".to_string(),
+                    enabled: true,
                     node_id: Some("dtn://va3nb/".to_string()),
                     schedule: None,
+                    max_retries: None,
                 }],
                 ..Default::default()
             }),
             policy: None,
             schedule: None,
+            max_retries: None,
             aliases: vec!["40M".to_string()],
             modem_process: None,
             cat_control: None,
@@ -1863,6 +1866,7 @@ mod tests {
             },
             policy: None,
             schedule: None,
+            max_retries: None,
             aliases: vec!["INET".to_string()],
             modem_process: None,
             cat_control: None,

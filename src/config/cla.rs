@@ -72,6 +72,9 @@ pub struct ModemProcessConfig {
     pub working_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub auto_restart: bool,
+    /// Optional maximum consecutive restart attempts before backing off permanently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
 }
 
 /// Alias for [`ModemProcessConfig`] when used for managed auxiliary processes such as `rigctld`.
@@ -86,6 +89,7 @@ impl Default for ModemProcessConfig {
             args: Vec::new(),
             working_dir: None,
             auto_restart: true,
+            max_retries: None,
         }
     }
 }
@@ -155,6 +159,9 @@ pub struct ClaConfig {
     /// Optional contact schedule for this CLA.
     #[serde(default)]
     pub schedule: Option<ScheduleConfig>,
+    /// Optional maximum failed dial/transport retry attempts per window or session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
     /// Optional APRS-style CLA/band aliases (e.g. `["VHF", "2M"]`, `["QO100"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
@@ -182,6 +189,18 @@ impl ClaConfig {
     #[must_use]
     pub fn effective_aliases(&self) -> Vec<String> {
         canonical_cla_aliases(self.cla_type.type_name(), &self.aliases)
+    }
+
+    /// Returns `true` if this CLA (or any of its configured peers) operates in schedule or one-shot mode.
+    #[must_use]
+    pub fn is_scheduled_or_oneshot(&self) -> bool {
+        if self.schedule.is_some() {
+            return true;
+        }
+        match &self.cla_type {
+            ClaType::MercuryArq(m) => m.peers.iter().any(|p| p.schedule.is_some()),
+            _ => false,
+        }
     }
 }
 
@@ -335,6 +354,14 @@ pub struct Tcpclv4HamConfig {
     /// Outbound peer socket addresses to connect to (e.g. `["44.27.131.233:4556"]`).
     pub peers: Option<Vec<String>>,
 
+    /// Peer socket addresses from `peers` that are administratively disabled (`enabled = false`).
+    #[serde(
+        default,
+        alias = "disabled_peers",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub disabled_peers: Vec<String>,
+
     /// Largest acceptable single-segment payload in bytes.
     pub segment_mru: Option<NonZeroU64>,
 
@@ -404,12 +431,18 @@ impl Default for MercuryArqHamConfig {
 pub struct MercuryPeerHamConfig {
     /// Remote callsign.
     pub callsign: String,
+    /// Administrative enable flag (`false` preserves per-peer disabled state across CLA enable/resume).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     /// Remote node EID. If omitted, defaults to `dtn://<callsign>/`.
     #[serde(default)]
     pub node_id: Option<String>,
     /// Optional scheduled contact plan.
     #[serde(default)]
     pub schedule: Option<ScheduleConfig>,
+    /// Optional maximum failed dial attempts for this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
 }
 
 impl MercuryPeerHamConfig {
@@ -433,6 +466,8 @@ pub enum ScheduleConfig {
         cron: String,
         #[serde(with = "crate::duration::serde_duration")]
         duration: std::time::Duration,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<u32>,
     },
     #[serde(rename = "one-shot", alias = "oneshot")]
     OneShot {
@@ -440,5 +475,7 @@ pub enum ScheduleConfig {
         start: Option<String>,
         #[serde(default)]
         end: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<u32>,
     },
 }

@@ -77,6 +77,16 @@ struct RegisteredContactPeer {
     endpoint: Arc<dyn ContactExecutionEndpoint>,
 }
 
+/// Runtime entry for a single configured peer belonging to a [`ManagedClaEntry`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedPeerEntry {
+    pub id: String,
+    pub enabled: bool,
+    pub paused_by_user: bool,
+    pub status: PeerConnectionStatus,
+    pub last_attempt_at: Option<String>,
+}
+
 /// Runtime entry for a single configured CLA managed by [`ClaManager`].
 pub struct ManagedClaEntry {
     pub config: ClaConfig,
@@ -85,11 +95,14 @@ pub struct ManagedClaEntry {
     pub error_detail: Option<String>,
     pub runtime_handle: Option<Arc<dyn ClaRuntimeHandle>>,
     pub coordinator_cmd: Option<mpsc::Sender<CoordinatorCommand>>,
+    pub coordinator_cmds: Vec<mpsc::Sender<CoordinatorCommand>>,
     pub coordinator_status: Option<watch::Receiver<CoordinatorWindowStatus>>,
     pub modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
     pub cancel_tx: Option<watch::Sender<bool>>,
+    pub lifecycle_gate: Option<Arc<crate::cla_observer::ClaLifecycleGate>>,
+    pub peers: HashMap<String, ManagedPeerEntry>,
     pub ptt_tracker: Arc<std::sync::Mutex<PttTotTracker>>,
     pub console: Arc<ClaConsoleBuffer>,
     pub in_flight: Option<InFlightTransferDto>,
@@ -104,13 +117,50 @@ impl ManagedClaEntry {
             .map_or(60, |c| c.tx_tot_warning_sec);
         let initial_state = if !config.enabled {
             ClaOperationalState::Disabled
+        } else if config.is_scheduled_or_oneshot() {
+            ClaOperationalState::IdleScheduled
         } else if config.modem_process.as_ref().is_some_and(|m| m.enabled) {
             ClaOperationalState::ModemStarting
-        } else if config.schedule.is_some() {
-            ClaOperationalState::IdleScheduled
         } else {
             ClaOperationalState::IdleManual
         };
+
+        let mut peers = HashMap::new();
+        match &config.cla_type {
+            crate::config::cla::ClaType::MercuryArq(m) => {
+                for p in &m.peers {
+                    peers.insert(
+                        p.callsign.clone(),
+                        ManagedPeerEntry {
+                            id: p.callsign.clone(),
+                            enabled: p.enabled,
+                            paused_by_user: false,
+                            status: PeerConnectionStatus::Disconnected,
+                            last_attempt_at: None,
+                        },
+                    );
+                }
+            }
+            crate::config::cla::ClaType::TcpClv4(t) => {
+                if let Some(ref list) = t.peers {
+                    for addr in list {
+                        let enabled = !t.disabled_peers.iter().any(|d| d == addr);
+                        peers.insert(
+                            addr.clone(),
+                            ManagedPeerEntry {
+                                id: addr.clone(),
+                                enabled,
+                                paused_by_user: false,
+                                status: PeerConnectionStatus::Disconnected,
+                                last_attempt_at: None,
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+
         Self {
             config,
             state: initial_state,
@@ -118,15 +168,30 @@ impl ManagedClaEntry {
             error_detail: None,
             runtime_handle: None,
             coordinator_cmd: None,
+            coordinator_cmds: Vec::new(),
             coordinator_status: None,
             modem_supervisor: None,
             cat_supervisor: None,
             cat_rx: None,
             cancel_tx: None,
+            lifecycle_gate: None,
+            peers,
             ptt_tracker: Arc::new(std::sync::Mutex::new(PttTotTracker::new(tot_sec))),
             console: Arc::new(ClaConsoleBuffer::new()),
             in_flight: None,
         }
+    }
+
+    /// Returns all coordinator command channels associated with this CLA (single or multi-peer).
+    #[must_use]
+    pub fn all_coordinator_cmds(&self) -> Vec<mpsc::Sender<CoordinatorCommand>> {
+        let mut out = self.coordinator_cmds.clone();
+        if let Some(ref single) = self.coordinator_cmd
+            && !out.iter().any(|tx| tx.same_channel(single))
+        {
+            out.push(single.clone());
+        }
+        out
     }
 }
 
@@ -673,6 +738,7 @@ impl ClaManager {
     }
 
     /// Opens an opportunistic contact window on a CLA.
+    /// Opens an opportunistic contact window for `cla` (if not disabled or paused).
     pub async fn open_window(
         &self,
         name: &str,
@@ -680,27 +746,48 @@ impl ClaManager {
         duration: Duration,
         until_drained: bool,
     ) -> Result<(), String> {
-        let (coord_cmd, handle) = {
+        let (coord_cmds, handle) = {
             let guard = self.managed_clas.read().await;
             let entry = guard
                 .get(name)
                 .ok_or_else(|| format!("CLA '{name}' not found"))?;
-            if entry.state == ClaOperationalState::Disabled {
+            if entry.state == ClaOperationalState::Disabled || !entry.config.enabled {
                 return Err("Cannot open window on a disabled CLA".to_string());
             }
-            (entry.coordinator_cmd.clone(), entry.runtime_handle.clone())
+            if entry.state == ClaOperationalState::PausedByUser {
+                return Err("Cannot open window on a paused CLA".to_string());
+            }
+            if let Some(ref peer_id) = peer
+                && let Some(p) = entry.peers.get(peer_id)
+                && (!p.enabled || p.paused_by_user)
+            {
+                return Err(format!(
+                    "Cannot open window: peer '{peer_id}' is disabled or paused"
+                ));
+            }
+            (entry.all_coordinator_cmds(), entry.runtime_handle.clone())
         };
 
         self.ensure_aux_processes_running(name).await;
 
-        if let Some(tx) = coord_cmd {
-            tx.send(CoordinatorCommand::OpenOpportunisticWindow {
-                callsign: peer.clone(),
-                duration,
-                until_drained,
-            })
-            .await
-            .map_err(|_| format!("Coordinator for CLA '{name}' is closed"))?;
+        if !coord_cmds.is_empty() {
+            let mut sent = false;
+            for tx in &coord_cmds {
+                if tx
+                    .send(CoordinatorCommand::OpenOpportunisticWindow {
+                        callsign: peer.clone(),
+                        duration,
+                        until_drained,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    sent = true;
+                }
+            }
+            if !sent {
+                return Err(format!("Coordinator for CLA '{name}' is closed"));
+            }
             self.push_console(
                 name,
                 "CMD",
@@ -732,115 +819,221 @@ impl ClaManager {
         Err(format!("CLA '{name}' has no active runtime handle"))
     }
 
-    /// Aborts active session/burst and transitions CLA to `PAUSED_BY_USER` (suspending crons).
-    pub async fn abort_cla(&self, name: &str) -> Result<(), String> {
-        let (coord_cmd, handle) = {
+    /// Runtime-only pause (`PAUSED_BY_USER`): immediately aborts active TX/sessions, silences
+    /// inbound connections, and cascades to all peers without modifying the config file.
+    pub async fn pause_cla(&self, name: &str) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let (coord_cmds, handle, gate, peer_keys) = {
             let mut guard = self.managed_clas.write().await;
             let entry = guard
                 .get_mut(name)
                 .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            if entry.state == ClaOperationalState::Disabled {
+                return Err(format!("CLA '{name}' is disabled"));
+            }
             entry.state = ClaOperationalState::PausedByUser;
             entry.active_peer = None;
-            (entry.coordinator_cmd.clone(), entry.runtime_handle.clone())
+            let mut keys = Vec::with_capacity(entry.peers.len());
+            for (k, p) in entry.peers.iter_mut() {
+                if p.enabled {
+                    p.paused_by_user = true;
+                }
+                p.status = PeerConnectionStatus::Disconnected;
+                keys.push(k.clone());
+            }
+            (
+                entry.all_coordinator_cmds(),
+                entry.runtime_handle.clone(),
+                entry.lifecycle_gate.clone(),
+                keys,
+            )
         };
 
-        self.ensure_aux_processes_running(name).await;
-
-        if let Some(tx) = coord_cmd {
+        if let Some(g) = gate {
+            g.silence_and_withdraw_peers().await;
+        }
+        for tx in coord_cmds {
             let _ = tx.send(CoordinatorCommand::PauseByUser).await;
         }
+        for k in peer_keys {
+            self.set_status_by_key(&k, PeerConnectionStatus::Disconnected)
+                .await;
+        }
         if let Some(h) = handle {
-            h.abort().await?;
+            h.pause().await?;
         }
         Ok(())
     }
 
-    /// Resumes schedule/readiness from `PAUSED_BY_USER`, `ERROR`, or `DISABLED`.
+    /// Aborts active session/burst and transitions CLA to `PAUSED_BY_USER` (runtime-only).
+    pub async fn abort_cla(&self, name: &str) -> Result<(), String> {
+        self.pause_cla(name).await
+    }
+
+    /// Runtime-only resume from `PAUSED_BY_USER` or `ERROR` (never mutates the config file).
+    /// Uniformly clears `PAUSED_BY_USER` on the CLA and all its `enabled == true` peers.
     pub async fn resume_cla(&self, name: &str) -> Result<ClaOperationalState, String> {
         let _mutation_guard = self.mutation_lock.lock().await;
-        let (was_disabled_unregistered, cfg_opt, coord_cmd, handle, next_state) = {
+        let (coord_cmds, handle, gate, next_state) = {
             let mut guard = self.managed_clas.write().await;
             let entry = guard
                 .get_mut(name)
                 .ok_or_else(|| format!("CLA '{name}' not found"))?;
-            let was_disabled = !entry.config.enabled || entry.runtime_handle.is_none();
-            entry.config.enabled = true;
+            if !entry.config.enabled || entry.state == ClaOperationalState::Disabled {
+                return Err(format!(
+                    "CLA '{name}' is disabled; use enable instead of resume"
+                ));
+            }
             entry.error_detail = None;
-            let next = if entry.config.schedule.is_some() {
+            for p in entry.peers.values_mut() {
+                if p.enabled {
+                    p.paused_by_user = false;
+                }
+            }
+            let next = if entry.config.is_scheduled_or_oneshot() {
                 ClaOperationalState::IdleScheduled
             } else {
                 ClaOperationalState::IdleManual
             };
             entry.state = next;
             (
-                was_disabled,
-                was_disabled.then(|| entry.config.clone()),
-                entry.coordinator_cmd.clone(),
+                entry.all_coordinator_cmds(),
                 entry.runtime_handle.clone(),
+                entry.lifecycle_gate.clone(),
                 next,
             )
         };
 
-        let factory_opt = self.engine_factory.read().await.clone();
-        if was_disabled_unregistered
-            && handle.is_none()
-            && let Some(cfg) = cfg_opt
-            && let Some(factory) = factory_opt
-        {
-            let root_cs = self.root_callsign.read().await.clone();
-            match factory.build_and_register(&cfg, root_cs.as_deref()).await {
-                Ok(built) => {
-                    let final_state = if built.initial_error.is_some() {
-                        ClaOperationalState::Error
-                    } else if cfg.schedule.is_some() {
-                        ClaOperationalState::IdleScheduled
-                    } else {
-                        ClaOperationalState::IdleManual
-                    };
-                    {
-                        let mut guard = self.managed_clas.write().await;
-                        if let Some(entry) = guard.get_mut(name) {
-                            entry.runtime_handle = Some(built.runtime_handle);
-                            entry.coordinator_cmd = built.coordinator_cmd;
-                            entry.coordinator_status = built.coordinator_status;
-                            entry.modem_supervisor = built.modem_supervisor;
-                            entry.cat_supervisor = built.cat_supervisor;
-                            entry.cat_rx = built.cat_rx;
-                            entry.cancel_tx = built.cancel_tx;
-                            entry.error_detail = built.initial_error;
-                            entry.state = final_state;
-                        }
-                    }
-                    self.persist_if_configured().await?;
-                    return Ok(final_state);
-                }
-                Err(e) => {
-                    let mut guard = self.managed_clas.write().await;
-                    if let Some(entry) = guard.get_mut(name) {
-                        entry.state = ClaOperationalState::Error;
-                        entry.error_detail = Some(e.to_string());
-                    }
-                    return Err(format!("Failed to re-register CLA '{name}': {e}"));
-                }
-            }
+        if let Some(g) = gate {
+            g.unsilence_and_restore_peers().await;
         }
-
-        if let Some(tx) = coord_cmd {
+        for tx in coord_cmds {
             let _ = tx.send(CoordinatorCommand::Resume).await;
         }
         if let Some(h) = handle {
             h.resume().await?;
         }
-        if was_disabled_unregistered {
-            self.persist_if_configured().await?;
+        Ok(next_state)
+    }
+
+    /// Persisted enable (`enabled = true`, persist-first): writes config atomically first,
+    /// then reuses existing runtime structures in-place without reinstantiation.
+    pub async fn enable_cla(&self, name: &str) -> Result<ClaOperationalState, String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let (has_handle, is_sched, cfg_for_build, next_state) = {
+            let guard = self.managed_clas.read().await;
+            let entry = guard
+                .get(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            let is_sched = entry.config.is_scheduled_or_oneshot();
+            let next = if is_sched {
+                ClaOperationalState::IdleScheduled
+            } else {
+                ClaOperationalState::IdleManual
+            };
+            let mut cfg = entry.config.clone();
+            cfg.enabled = true;
+            (entry.runtime_handle.is_some(), is_sched, cfg, next)
+        };
+
+        // Persist-first: abort without mutating runtime state if disk persistence fails.
+        self.persist_cla_enabled_if_configured(name, true).await?;
+
+        if !has_handle {
+            let factory_opt = self.engine_factory.read().await.clone();
+            if let Some(factory) = factory_opt {
+                let root_cs = self.root_callsign.read().await.clone();
+                match factory
+                    .build_and_register(&cfg_for_build, root_cs.as_deref())
+                    .await
+                {
+                    Ok(built) => {
+                        let final_state = if built.initial_error.is_some() {
+                            ClaOperationalState::Error
+                        } else {
+                            next_state
+                        };
+                        let mut guard = self.managed_clas.write().await;
+                        if let Some(entry) = guard.get_mut(name) {
+                            entry.config.enabled = true;
+                            entry.runtime_handle = Some(built.runtime_handle);
+                            entry.coordinator_cmd = built.coordinator_cmd;
+                            entry.coordinator_cmds = built.coordinator_cmds;
+                            entry.coordinator_status = built.coordinator_status;
+                            entry.modem_supervisor = built.modem_supervisor;
+                            entry.cat_supervisor = built.cat_supervisor;
+                            entry.cat_rx = built.cat_rx;
+                            entry.cancel_tx = built.cancel_tx;
+                            entry.lifecycle_gate = built.lifecycle_gate;
+                            entry.error_detail = built.initial_error;
+                            entry.state = final_state;
+                        }
+                        return Ok(final_state);
+                    }
+                    Err(e) => {
+                        let mut guard = self.managed_clas.write().await;
+                        if let Some(entry) = guard.get_mut(name) {
+                            entry.config.enabled = true;
+                            entry.state = ClaOperationalState::Error;
+                            entry.error_detail = Some(e.to_string());
+                        }
+                        return Err(format!("Failed to initialize CLA '{name}': {e}"));
+                    }
+                }
+            }
+        }
+
+        let (coord_cmds, handle, gate) = {
+            let mut guard = self.managed_clas.write().await;
+            let entry = guard
+                .get_mut(name)
+                .ok_or_else(|| format!("CLA '{name}' not found"))?;
+            entry.config.enabled = true;
+            entry.error_detail = None;
+            entry.state = next_state;
+            for p in entry.peers.values_mut() {
+                if p.enabled {
+                    p.paused_by_user = false;
+                }
+            }
+            (
+                entry.all_coordinator_cmds(),
+                entry.runtime_handle.clone(),
+                entry.lifecycle_gate.clone(),
+            )
+        };
+
+        if let Some(g) = gate {
+            g.unsilence_and_restore_peers().await;
+        }
+        for tx in coord_cmds {
+            let _ = tx.send(CoordinatorCommand::Enable).await;
+        }
+        if let Some(h) = handle {
+            h.enable().await?;
+        }
+        if !is_sched {
+            self.ensure_aux_processes_running(name).await;
         }
         Ok(next_state)
     }
 
-    /// Administratively disables a CLA (`DISABLED`), stopping its modem, coordinator, and CAT tasks.
+    /// Administratively disables a CLA (`DISABLED`, persist-first): persists `cla.enabled = false`
+    /// atomically first (preserving per-peer `enabled` flags), then immediately aborts TX,
+    /// silences inbound connections, cascades to all peers, and keeps runtime structures in-place.
     pub async fn disable_cla(&self, name: &str) -> Result<(), String> {
         let _mutation_guard = self.mutation_lock.lock().await;
-        let (handle, modem, cancel_tx, coord_cmd) = {
+        {
+            let guard = self.managed_clas.read().await;
+            if !guard.contains_key(name) {
+                return Err(format!("CLA '{name}' not found"));
+            }
+        }
+
+        // Persist-first: if disk persistence fails, leave runtime untouched.
+        self.persist_cla_enabled_if_configured(name, false).await?;
+
+        let (handle, modem, coord_cmds, gate, peer_keys) = {
             let mut guard = self.managed_clas.write().await;
             let entry = guard
                 .get_mut(name)
@@ -848,31 +1041,274 @@ impl ClaManager {
             entry.config.enabled = false;
             entry.state = ClaOperationalState::Disabled;
             entry.active_peer = None;
-            entry.cat_rx = None;
-            entry.cat_supervisor = None;
-            entry.coordinator_status = None;
+            let mut keys = Vec::with_capacity(entry.peers.len());
+            for (k, p) in entry.peers.iter_mut() {
+                p.status = PeerConnectionStatus::Disconnected;
+                keys.push(k.clone());
+            }
             (
-                entry.runtime_handle.take(),
-                entry.modem_supervisor.take(),
-                entry.cancel_tx.take(),
-                entry.coordinator_cmd.take(),
+                entry.runtime_handle.clone(),
+                entry.modem_supervisor.clone(),
+                entry.all_coordinator_cmds(),
+                entry.lifecycle_gate.clone(),
+                keys,
             )
         };
-        if let Some(tx) = cancel_tx {
-            let _ = tx.send(true);
+
+        if let Some(g) = gate {
+            g.silence_and_withdraw_peers().await;
         }
-        if let Some(tx) = coord_cmd {
-            let _ = tx.send(CoordinatorCommand::PauseByUser).await;
+        for tx in coord_cmds {
+            let _ = tx.send(CoordinatorCommand::Disable).await;
+        }
+        for k in peer_keys {
+            self.set_status_by_key(&k, PeerConnectionStatus::Disconnected)
+                .await;
         }
         if let Some(h) = handle {
-            h.shutdown_and_unregister().await;
+            h.disable().await?;
         }
         if let Some(m) = modem {
             m.stop().await;
         }
-        self.release_cat_supervisor(name).await;
-        self.persist_if_configured().await?;
         Ok(())
+    }
+
+    /// Re-applies `disable()` to all `Disabled` CLA runtime handles (called after `bpa.start()`
+    /// spawns driver tasks so disabled drivers immediately enter paused/silenced state).
+    pub async fn enforce_disabled_runtime_handles(&self) {
+        let handles: Vec<Arc<dyn ClaRuntimeHandle>> = {
+            let guard = self.managed_clas.read().await;
+            guard
+                .values()
+                .filter(|e| !e.config.enabled || e.state == ClaOperationalState::Disabled)
+                .filter_map(|e| e.runtime_handle.clone())
+                .collect()
+        };
+        for h in handles {
+            let _ = h.disable().await;
+        }
+    }
+
+    /// Lists per-peer runtime entries for `cla_name`.
+    pub async fn list_cla_peers(&self, cla_name: &str) -> Result<Vec<ManagedPeerEntry>, String> {
+        let guard = self.managed_clas.read().await;
+        let entry = guard
+            .get(cla_name)
+            .ok_or_else(|| format!("CLA '{cla_name}' not found"))?;
+        let mut peers: Vec<ManagedPeerEntry> = entry.peers.values().cloned().collect();
+        peers.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(peers)
+    }
+
+    /// Resolves a peer key case-insensitively inside `entry.peers`.
+    fn find_peer_key(entry: &ManagedClaEntry, peer_id: &str) -> Option<String> {
+        entry
+            .peers
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(peer_id))
+            .cloned()
+    }
+
+    /// Tears down any active contact session for `peer_key`.
+    async fn disconnect_peer_session(&self, cla_name: &str, peer_key: &str) {
+        let matched_contact = {
+            let guard = self.contact_peers.read().await;
+            guard
+                .iter()
+                .find(|p| p.callsign.eq_ignore_ascii_case(peer_key))
+                .cloned()
+        };
+        if let Some(peer) = matched_contact {
+            let _ = peer.endpoint.end_contact(&peer.callsign).await;
+        }
+        let handle = {
+            let mut guard = self.managed_clas.write().await;
+            if let Some(entry) = guard.get_mut(cla_name)
+                && entry
+                    .active_peer
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(peer_key))
+            {
+                entry.active_peer = None;
+                entry.runtime_handle.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(h) = handle {
+            let _ = h.abort().await;
+        }
+    }
+
+    /// Persisted peer disable (`peer.enabled = false`, persist-first).
+    pub async fn disable_peer(&self, cla_name: &str, peer_id: &str) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let canonical_key = {
+            let guard = self.managed_clas.read().await;
+            let entry = guard
+                .get(cla_name)
+                .ok_or_else(|| format!("CLA '{cla_name}' not found"))?;
+            Self::find_peer_key(entry, peer_id)
+                .ok_or_else(|| format!("Peer '{peer_id}' not found on CLA '{cla_name}'"))?
+        };
+        self.persist_peer_enabled_if_configured(cla_name, &canonical_key, false)
+            .await?;
+
+        let mut guard = self.managed_clas.write().await;
+        if let Some(entry) = guard.get_mut(cla_name) {
+            if let Some(p) = entry.peers.get_mut(&canonical_key) {
+                p.enabled = false;
+                p.status = PeerConnectionStatus::Disconnected;
+            }
+            match &mut entry.config.cla_type {
+                crate::config::cla::ClaType::MercuryArq(m) => {
+                    for p in &mut m.peers {
+                        if p.callsign.eq_ignore_ascii_case(&canonical_key) {
+                            p.enabled = false;
+                        }
+                    }
+                }
+                crate::config::cla::ClaType::TcpClv4(t)
+                    if !t.disabled_peers.iter().any(|d| d == &canonical_key) =>
+                {
+                    t.disabled_peers.push(canonical_key.clone());
+                }
+                _ => {}
+            }
+        }
+        drop(guard);
+        self.disconnect_peer_session(cla_name, &canonical_key).await;
+        self.set_status_by_key(&canonical_key, PeerConnectionStatus::Disconnected)
+            .await;
+        Ok(())
+    }
+
+    /// Persisted peer enable (`peer.enabled = true`, persist-first).
+    pub async fn enable_peer(&self, cla_name: &str, peer_id: &str) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let canonical_key = {
+            let guard = self.managed_clas.read().await;
+            let entry = guard
+                .get(cla_name)
+                .ok_or_else(|| format!("CLA '{cla_name}' not found"))?;
+            Self::find_peer_key(entry, peer_id)
+                .ok_or_else(|| format!("Peer '{peer_id}' not found on CLA '{cla_name}'"))?
+        };
+        self.persist_peer_enabled_if_configured(cla_name, &canonical_key, true)
+            .await?;
+
+        let mut guard = self.managed_clas.write().await;
+        if let Some(entry) = guard.get_mut(cla_name) {
+            if let Some(p) = entry.peers.get_mut(&canonical_key) {
+                p.enabled = true;
+                p.paused_by_user = false;
+            }
+            match &mut entry.config.cla_type {
+                crate::config::cla::ClaType::MercuryArq(m) => {
+                    for p in &mut m.peers {
+                        if p.callsign.eq_ignore_ascii_case(&canonical_key) {
+                            p.enabled = true;
+                        }
+                    }
+                }
+                crate::config::cla::ClaType::TcpClv4(t) => {
+                    t.disabled_peers.retain(|d| d != &canonical_key);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Runtime-only peer pause (`paused_by_user = true`, never modifies config file).
+    pub async fn pause_peer(&self, cla_name: &str, peer_id: &str) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let canonical_key = {
+            let mut guard = self.managed_clas.write().await;
+            let entry = guard
+                .get_mut(cla_name)
+                .ok_or_else(|| format!("CLA '{cla_name}' not found"))?;
+            let key = Self::find_peer_key(entry, peer_id)
+                .ok_or_else(|| format!("Peer '{peer_id}' not found on CLA '{cla_name}'"))?;
+            if let Some(peer) = entry.peers.get_mut(&key) {
+                peer.paused_by_user = true;
+                peer.status = PeerConnectionStatus::Disconnected;
+            }
+            key
+        };
+        self.disconnect_peer_session(cla_name, &canonical_key).await;
+        self.set_status_by_key(&canonical_key, PeerConnectionStatus::Disconnected)
+            .await;
+        Ok(())
+    }
+
+    /// Runtime-only peer resume (`paused_by_user = false`, never modifies config file).
+    pub async fn resume_peer(&self, cla_name: &str, peer_id: &str) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let mut guard = self.managed_clas.write().await;
+        let entry = guard
+            .get_mut(cla_name)
+            .ok_or_else(|| format!("CLA '{cla_name}' not found"))?;
+        let key = Self::find_peer_key(entry, peer_id)
+            .ok_or_else(|| format!("Peer '{peer_id}' not found on CLA '{cla_name}'"))?;
+        let peer = entry
+            .peers
+            .get_mut(&key)
+            .ok_or_else(|| format!("Peer '{peer_id}' not found on CLA '{cla_name}'"))?;
+        if !peer.enabled {
+            return Err(format!(
+                "Peer '{peer_id}' is disabled; use enable instead of resume"
+            ));
+        }
+        peer.paused_by_user = false;
+        Ok(())
+    }
+
+    /// Returns `true` if `cla_name` (or `peer_id`, if found) is currently `Disabled` or `PausedByUser`.
+    pub async fn is_cla_or_peer_silenced(&self, cla_name: &str, peer_id: Option<&str>) -> bool {
+        let guard = self.managed_clas.read().await;
+        let Some(entry) = guard.get(cla_name) else {
+            return false;
+        };
+        if !entry.config.enabled
+            || matches!(
+                entry.state,
+                ClaOperationalState::Disabled | ClaOperationalState::PausedByUser
+            )
+        {
+            return true;
+        }
+        if let Some(pid) = peer_id
+            && let Some(p) = entry.peers.get(pid)
+        {
+            return !p.enabled || p.paused_by_user;
+        }
+        false
+    }
+
+    /// Returns `true` if any managed CLA owning `peer_key` is disabled/paused, or the peer itself is disabled/paused.
+    pub async fn is_peer_silenced_by_addr(&self, peer_key: &str) -> bool {
+        let guard = self.managed_clas.read().await;
+        for entry in guard.values() {
+            if let Some(p) = entry
+                .peers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(peer_key))
+                .map(|(_, v)| v)
+            {
+                if !entry.config.enabled
+                    || matches!(
+                        entry.state,
+                        ClaOperationalState::Disabled | ClaOperationalState::PausedByUser
+                    )
+                {
+                    return true;
+                }
+                return !p.enabled || p.paused_by_user;
+            }
+        }
+        false
     }
 
     /// Restarts the managed external modem CLI subprocess for a CLA.
@@ -1060,27 +1496,27 @@ impl ClaManager {
         }
 
         let mut entry = ManagedClaEntry::from_config(cfg.clone());
-        let factory_opt = if cfg.enabled {
-            self.engine_factory.read().await.clone()
-        } else {
-            None
-        };
+        let factory_opt = self.engine_factory.read().await.clone();
         if let Some(factory) = factory_opt {
             let root_cs = self.root_callsign.read().await.clone();
             match factory.build_and_register(&cfg, root_cs.as_deref()).await {
                 Ok(built) => {
                     entry.runtime_handle = Some(built.runtime_handle);
                     entry.coordinator_cmd = built.coordinator_cmd;
+                    entry.coordinator_cmds = built.coordinator_cmds;
                     entry.coordinator_status = built.coordinator_status;
                     entry.modem_supervisor = built.modem_supervisor;
                     entry.cat_supervisor = built.cat_supervisor;
                     entry.cat_rx = built.cat_rx;
                     entry.cancel_tx = built.cancel_tx;
+                    entry.lifecycle_gate = built.lifecycle_gate;
                     if let Some(err) = built.initial_error {
                         entry.state = ClaOperationalState::Error;
                         entry.error_detail = Some(err);
+                    } else if !cfg.enabled {
+                        entry.state = ClaOperationalState::Disabled;
                     } else if entry.state == ClaOperationalState::ModemStarting {
-                        entry.state = if cfg.schedule.is_some() {
+                        entry.state = if cfg.is_scheduled_or_oneshot() {
                             ClaOperationalState::IdleScheduled
                         } else {
                             ClaOperationalState::IdleManual
@@ -1175,6 +1611,7 @@ impl ClaManager {
             return Ok(());
         };
         let clas = self.current_clas_config().await;
+        let _write_guard = crate::config::HamConfig::config_write_lock().lock().await;
         tokio::task::spawn_blocking(move || {
             crate::config::HamConfig::persist_clas_atomic(&path, &clas)
         })
@@ -1183,6 +1620,73 @@ impl ClaManager {
         .map_err(|e| {
             warn!("Failed to persist CLAs: {e}");
             format!("Failed to persist CLA configuration: {e}")
+        })
+    }
+
+    async fn persist_cla_enabled_if_configured(
+        &self,
+        cla_name: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let _persist_guard = self.persist_lock.lock().await;
+        let path_opt = self.config_path.read().await.clone();
+        let Some(path) = path_opt else {
+            return Ok(());
+        };
+        let mut fallback_clas = self.current_clas_config().await;
+        for c in &mut fallback_clas {
+            if c.name == cla_name {
+                c.enabled = enabled;
+            }
+        }
+        let cla_owned = cla_name.to_string();
+        let _write_guard = crate::config::HamConfig::config_write_lock().lock().await;
+        tokio::task::spawn_blocking(
+            move || match crate::config::HamConfig::patch_cla_enabled_atomic(
+                &path, &cla_owned, enabled,
+            ) {
+                Ok(()) => Ok(()),
+                Err(e) if path.exists() && e.to_string().contains("not found in") => {
+                    crate::config::HamConfig::persist_clas_atomic(&path, &fallback_clas)
+                }
+                Err(e) => Err(e),
+            },
+        )
+        .await
+        .map_err(|e| format!("Persistence task panicked: {e}"))?
+        .map_err(|e| {
+            warn!("Failed to persist CLA enabled state: {e}");
+            format!("Failed to persist CLA enabled state: {e}")
+        })
+    }
+
+    async fn persist_peer_enabled_if_configured(
+        &self,
+        cla_name: &str,
+        peer_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let _persist_guard = self.persist_lock.lock().await;
+        let path_opt = self.config_path.read().await.clone();
+        let Some(path) = path_opt else {
+            return Ok(());
+        };
+        let cla_owned = cla_name.to_string();
+        let peer_owned = peer_id.to_string();
+        let _write_guard = crate::config::HamConfig::config_write_lock().lock().await;
+        tokio::task::spawn_blocking(move || {
+            crate::config::HamConfig::patch_peer_enabled_atomic(
+                &path,
+                &cla_owned,
+                &peer_owned,
+                enabled,
+            )
+        })
+        .await
+        .map_err(|e| format!("Persistence task panicked: {e}"))?
+        .map_err(|e| {
+            warn!("Failed to persist peer enabled state: {e}");
+            format!("Failed to persist peer enabled state: {e}")
         })
     }
 
@@ -1370,6 +1874,10 @@ impl ClaManager {
         cla: &Arc<hardy_tcpclv4::Tcpclv4>,
         addr: SocketAddr,
     ) -> anyhow::Result<bool> {
+        if self.is_peer_silenced_by_addr(&addr.to_string()).await {
+            anyhow::bail!("TCPCL peer {} is disabled or paused", addr);
+        }
+
         let dial_lock = self.tcp_dial_lock(addr).await;
         let _dial_guard = dial_lock.lock().await;
 
@@ -1440,6 +1948,9 @@ impl ClaManager {
         };
 
         if let Some(peer) = matched_contact {
+            if self.is_peer_silenced_by_addr(&peer.callsign).await {
+                anyhow::bail!("Contact peer {} is disabled or paused", peer.callsign);
+            }
             info!(
                 "Connection attempt initiated for contact peer {}",
                 peer.callsign
@@ -1757,11 +2268,13 @@ mod tests {
                         unregistered: self.unregistered_count.clone(),
                     }),
                     coordinator_cmd: None,
+                    coordinator_cmds: Vec::new(),
                     coordinator_status: None,
                     modem_supervisor: None,
                     cat_supervisor: None,
                     cat_rx: None,
                     cancel_tx: Some(cancel_tx),
+                    lifecycle_gate: None,
                     initial_error: None,
                 })
             }
@@ -1786,6 +2299,7 @@ mod tests {
             advertise: true,
             aliases: vec![],
             schedule: None,
+            max_retries: None,
             policy: None,
             modem_process: None,
             cat_control: None,
@@ -1798,16 +2312,23 @@ mod tests {
         mgr.upsert_cla(cfg.clone(), true, false).await.unwrap();
         assert_eq!(built_count.load(Ordering::SeqCst), 1);
 
+        // Disable reuses runtime structures in-place without unregistering or dropping.
         mgr.disable_cla("test-cla").await.unwrap();
-        tokio::task::yield_now().await;
-        assert!(cancel_observed.load(Ordering::SeqCst));
-        assert_eq!(unregistered_count.load(Ordering::SeqCst), 1);
+        assert!(!cancel_observed.load(Ordering::SeqCst));
+        assert_eq!(unregistered_count.load(Ordering::SeqCst), 0);
 
+        // Enable reuses the same runtime structures without reinstantiating.
+        mgr.enable_cla("test-cla").await.unwrap();
+        assert_eq!(built_count.load(Ordering::SeqCst), 1);
+
+        // Pause & Resume also reuse in-place.
+        mgr.pause_cla("test-cla").await.unwrap();
         mgr.resume_cla("test-cla").await.unwrap();
-        assert_eq!(built_count.load(Ordering::SeqCst), 2);
+        assert_eq!(built_count.load(Ordering::SeqCst), 1);
+        assert_eq!(unregistered_count.load(Ordering::SeqCst), 0);
 
         mgr.delete_cla("test-cla").await.unwrap();
-        assert_eq!(unregistered_count.load(Ordering::SeqCst), 2);
+        assert_eq!(unregistered_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1829,6 +2350,7 @@ mod tests {
             advertise: true,
             aliases: vec![],
             schedule: None,
+            max_retries: None,
             policy: None,
             modem_process: None,
             cat_control: None,
@@ -1961,11 +2483,13 @@ mod tests {
                     init: hardy_bpa::cla::ClaInit::default(),
                     runtime_handle: Arc::new(NoopHandle),
                     coordinator_cmd: None,
+                    coordinator_cmds: Vec::new(),
                     coordinator_status: None,
                     modem_supervisor: None,
                     cat_supervisor: None,
                     cat_rx: None,
                     cancel_tx: Some(cancel_tx),
+                    lifecycle_gate: None,
                     initial_error: None,
                 })
             }
@@ -2003,7 +2527,9 @@ mod tests {
             schedule: Some(crate::config::cla::ScheduleConfig::Recurring {
                 cron: "*/43 * * * *".to_string(),
                 duration: Duration::from_secs(300),
+                max_retries: None,
             }),
+            max_retries: None,
             policy: None,
             modem_process: None,
             cat_control: None,
@@ -2012,6 +2538,7 @@ mod tests {
                 listeners: None,
                 require_tls: Some(false),
                 peers: Some(vec!["44.27.131.233:4556".to_string()]),
+                disabled_peers: Vec::new(),
                 segment_mru: None,
                 transfer_mru: None,
             }),
@@ -2022,12 +2549,16 @@ mod tests {
 
         mgr.disable_cla("tcpcl-f4jxq").await.unwrap();
 
-        let resume_res =
-            tokio::time::timeout(Duration::from_secs(3), mgr.resume_cla("tcpcl-f4jxq"))
+        // Runtime-only resume on a disabled CLA must fail without mutating config.
+        assert!(mgr.resume_cla("tcpcl-f4jxq").await.is_err());
+
+        let enable_res =
+            tokio::time::timeout(Duration::from_secs(3), mgr.enable_cla("tcpcl-f4jxq"))
                 .await
-                .expect("resume_cla deadlocked while persisting config");
-        resume_res.expect("resume_cla should succeed");
-        assert_eq!(built_count.load(Ordering::SeqCst), 2);
+                .expect("enable_cla deadlocked while persisting config");
+        enable_res.expect("enable_cla should succeed");
+        // In-place reuse: no reinstantiation!
+        assert_eq!(built_count.load(Ordering::SeqCst), 1);
 
         let content = std::fs::read_to_string(tmp_path).unwrap();
         let doc: toml::Value = toml::from_str(&content).expect("persisted TOML should be valid");
@@ -2056,6 +2587,7 @@ mod tests {
             args: vec!["-m".to_string(), "1".to_string()],
             working_dir: None,
             auto_restart: true,
+            max_retries: None,
         };
 
         let sup1 = mgr
@@ -2096,6 +2628,7 @@ mod tests {
             args: vec!["-p".to_string(), "8300".to_string()],
             working_dir: Some(PathBuf::from("/var/lib/dtnpm")),
             auto_restart: true,
+            max_retries: None,
         };
         mgr.register_local_trusted_process(&proc_cfg).await;
         assert!(mgr.is_local_trusted_process(&proc_cfg).await);
@@ -2116,6 +2649,7 @@ mod tests {
             cla_type: crate::config::cla::ClaType::TcpClv4(Default::default()),
             policy: None,
             schedule: None,
+            max_retries: None,
             aliases: Vec::new(),
             modem_process: Some(proc_cfg.clone()),
             cat_control: None,
@@ -2125,5 +2659,130 @@ mod tests {
             .await;
         mgr.delete_cla("prune-test").await.unwrap();
         assert!(!mgr.is_local_trusted_process(&proc_cfg).await);
+    }
+
+    #[tokio::test]
+    async fn test_persist_first_rollback_and_runtime_only_pause_and_cascade() {
+        use crate::config::cla::{ClaType, MercuryArqHamConfig, MercuryPeerHamConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let initial_toml = r#"# User header comment
+callsign = "STATA"
+
+[[clas]]
+# Keep this comment
+name = "merc-1"
+type = "mercury-arq"
+enabled = true
+
+[[clas.peers]]
+callsign = "STATB"
+enabled = true
+
+[[clas.peers]]
+callsign = "STATC"
+enabled = false
+"#;
+        std::fs::write(&cfg_path, initial_toml).unwrap();
+
+        let mgr = ClaManager::new();
+        mgr.configure_runtime(Some(cfg_path.clone()), Some("STATA".to_string()), None)
+            .await;
+
+        let mut entry = ManagedClaEntry::from_config(ClaConfig {
+            name: "merc-1".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
+                peers: vec![
+                    MercuryPeerHamConfig {
+                        callsign: "STATB".to_string(),
+                        enabled: true,
+                        node_id: None,
+                        schedule: None,
+                        max_retries: None,
+                    },
+                    MercuryPeerHamConfig {
+                        callsign: "STATC".to_string(),
+                        enabled: false,
+                        node_id: None,
+                        schedule: None,
+                        max_retries: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        });
+        let (coord_tx, mut coord_rx) = mpsc::channel(8);
+        entry.coordinator_cmds.push(coord_tx);
+        let gate = crate::cla_observer::ClaLifecycleGate::new();
+        entry.lifecycle_gate = Some(gate.clone());
+        mgr.register_managed_cla(entry).await;
+
+        // 1. Runtime-only pause & resume MUST NOT touch config.toml and MUST cascade to peers.
+        mgr.pause_cla("merc-1").await.unwrap();
+        assert!(gate.is_silenced());
+        assert!(matches!(
+            coord_rx.try_recv(),
+            Ok(CoordinatorCommand::PauseByUser)
+        ));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial_toml);
+        assert!(
+            mgr.open_window("merc-1", None, Duration::from_secs(10), false)
+                .await
+                .is_err()
+        );
+
+        mgr.resume_cla("merc-1").await.unwrap();
+        assert!(!gate.is_silenced());
+        assert!(matches!(
+            coord_rx.try_recv(),
+            Ok(CoordinatorCommand::Resume)
+        ));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial_toml);
+
+        // Individually paused STATB is also cleared by Resume CLA, while STATC stays disabled.
+        mgr.pause_peer("merc-1", "STATB").await.unwrap();
+        mgr.pause_cla("merc-1").await.unwrap();
+        let _ = coord_rx.try_recv();
+        mgr.resume_cla("merc-1").await.unwrap();
+        let _ = coord_rx.try_recv();
+        let peers = mgr.list_cla_peers("merc-1").await.unwrap();
+        let statb = peers.iter().find(|p| p.id == "STATB").unwrap();
+        let statc = peers.iter().find(|p| p.id == "STATC").unwrap();
+        assert!(statb.enabled && !statb.paused_by_user);
+        assert!(!statc.enabled);
+
+        // 2. Disable/Enable preserves comments AND per-peer enabled flags.
+        mgr.disable_cla("merc-1").await.unwrap();
+        assert!(gate.is_silenced());
+        let after_disable = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_disable.contains("# User header comment"));
+        assert!(after_disable.contains("# Keep this comment"));
+        let reloaded = crate::config::HamConfig::load(Some(&cfg_path)).unwrap();
+        assert!(!reloaded.clas[0].enabled);
+        if let ClaType::MercuryArq(m) = &reloaded.clas[0].cla_type {
+            assert!(m.peers[0].enabled);
+            assert!(!m.peers[1].enabled);
+        } else {
+            panic!("expected mercury-arq");
+        }
+        mgr.enable_cla("merc-1").await.unwrap();
+        assert!(!gate.is_silenced());
+
+        // 3. Persist-first rollback: pointing config_path to a non-existent directory causes disable_cla to fail without mutating runtime state.
+        let bad_path = dir.path().join("nonexistent-subdir").join("config.toml");
+        mgr.configure_runtime(Some(bad_path), Some("STATA".to_string()), None)
+            .await;
+        assert!(mgr.disable_cla("merc-1").await.is_err());
+        assert!(!gate.is_silenced());
+        assert!(mgr.get_cla_config("merc-1").await.unwrap().enabled);
     }
 }

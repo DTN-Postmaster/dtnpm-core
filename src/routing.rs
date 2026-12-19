@@ -180,42 +180,55 @@ impl RouteManager {
         };
 
         let routes = self.routes.read().await.clone();
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            return;
-        };
+        let route_count = routes.len();
+        let _write_guard = crate::config::HamConfig::config_write_lock().lock().await;
+        let path_clone = path.clone();
 
-        let is_toml = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let content = std::fs::read_to_string(&path_clone)?;
+            let is_toml = path_clone
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
 
-        let updated = if is_toml {
-            if let Ok(mut doc) = toml::from_str::<toml::Value>(&content)
-                && let Ok(routes_val) = toml::Value::try_from(&routes)
-                && let Some(table) = doc.as_table_mut()
-            {
-                table.insert("routes".to_string(), routes_val);
-                toml::to_string_pretty(&doc).ok()
+            let new_content = if is_toml {
+                let routes_json = serde_json::to_value(&routes)?;
+                crate::config::HamConfig::patch_toml_section_from_json(
+                    &content,
+                    "routes",
+                    &routes_json,
+                )?
             } else {
-                None
-            }
-        } else if let Ok(mut doc) = yaml_serde::from_str::<yaml_serde::Value>(&content)
-            && let Ok(routes_val) = yaml_serde::to_value(&routes)
-            && let yaml_serde::Value::Mapping(ref mut map) = doc
-        {
-            map.insert(yaml_serde::Value::String("routes".to_string()), routes_val);
-            yaml_serde::to_string(&doc).ok()
-        } else {
-            None
-        };
+                warn!(
+                    "Hot-writing legacy YAML config {}: comments and formatting are not preserved; migrate to config.toml for lossless persistence",
+                    path_clone.display()
+                );
+                let mut doc: yaml_serde::Value = yaml_serde::from_str(&content)?;
+                let routes_val = yaml_serde::to_value(&routes)?;
+                if let yaml_serde::Value::Mapping(ref mut map) = doc {
+                    map.insert(yaml_serde::Value::String("routes".to_string()), routes_val);
+                }
+                yaml_serde::to_string(&doc)?
+            };
 
-        if let Some(new_content) = updated {
-            if let Err(e) = std::fs::write(&path, new_content) {
-                warn!("Failed to persist routes to {}: {e}", path.display());
-            } else {
+            crate::config::HamConfig::atomic_write_file_0600(&path_clone, &new_content)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(())) => {
                 info!(
                     "Persisted {} static route(s) to configuration {}",
-                    routes.len(),
+                    route_count,
+                    path.display()
+                );
+            }
+            Ok(Err(e)) => {
+                warn!("Failed to persist routes to {}: {e}", path.display());
+            }
+            Err(e) => {
+                warn!(
+                    "Route persistence task panicked for {}: {e}",
                     path.display()
                 );
             }
@@ -271,5 +284,29 @@ mod tests {
         assert_eq!(specific_prio, 100);
         assert_eq!(wildcard_prio, 200);
         assert!(specific_prio < wildcard_prio);
+    }
+
+    #[tokio::test]
+    async fn test_route_persist_preserves_toml_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dtnpm.toml");
+        let initial = "# Top comment\ncallsign = \"STATA\"\n\n[storage]\n# Storage comment\npath = \"/tmp/s\"\n";
+        std::fs::write(&path, initial).unwrap();
+
+        let mgr = RouteManager::new(
+            vec![RouteConfig {
+                pattern: "dtn://peer1/**".to_string(),
+                cla: "tcpcl".to_string(),
+                next_hop: Some("dtn://peer1/".to_string()),
+                action: None,
+            }],
+            Some(path.clone()),
+        );
+        mgr.persist().await;
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# Top comment"));
+        assert!(updated.contains("# Storage comment"));
+        assert!(updated.contains("dtn://peer1/**"));
     }
 }

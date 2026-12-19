@@ -3,12 +3,14 @@
 
 use core::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hardy_bpa::async_trait;
 use hardy_bpa::cla::{Acceptance, Cla, ClaAddress, ForwardBundleResult, Result as ClaResult, Sink};
 use hardy_bpa::stream::{Receiver, Segment};
 use hardy_bpv7::bundle::Id;
 use hardy_bpv7::eid::NodeId;
+use tokio::sync::{Mutex, RwLock};
 
 /// Observer notified when a CLA reports a neighbor peer coming up or going down.
 pub trait PeerObserver: Send + Sync {
@@ -32,6 +34,117 @@ pub trait PeerObserver: Send + Sync {
     fn on_transfer_finished(&self, _cla_name: &str, _bundle_id: &Id) {}
 }
 
+/// Shared BPA-boundary lifecycle gate enforcing immediate TX/RX/peer silence when a CLA is
+/// `DISABLED` or `PAUSED_BY_USER`, without unregistering or reinstantiating the CLA.
+#[derive(Default)]
+pub struct ClaLifecycleGate {
+    silenced: AtomicBool,
+    sink: RwLock<Option<Arc<dyn Sink>>>,
+    active_peers: Mutex<Vec<ClaAddress>>,
+    known_peers: Mutex<Vec<(ClaAddress, Vec<NodeId>)>>,
+}
+
+impl ClaLifecycleGate {
+    /// Creates an active (unsilenced) lifecycle gate.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            silenced: AtomicBool::new(false),
+            sink: RwLock::new(None),
+            active_peers: Mutex::new(Vec::new()),
+            known_peers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Creates a pre-silenced lifecycle gate (for `enabled = false` dormant boot).
+    #[must_use]
+    pub fn new_silenced() -> Arc<Self> {
+        Arc::new(Self {
+            silenced: AtomicBool::new(true),
+            sink: RwLock::new(None),
+            active_peers: Mutex::new(Vec::new()),
+            known_peers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Returns `true` when the CLA is silenced (`DISABLED` or `PAUSED_BY_USER`).
+    #[must_use]
+    pub fn is_silenced(&self) -> bool {
+        self.silenced.load(Ordering::Acquire)
+    }
+
+    /// Silences or unsilences the gate.
+    pub fn set_silenced(&self, silenced: bool) {
+        self.silenced.store(silenced, Ordering::Release);
+    }
+
+    /// Records the underlying BPA [`Sink`] on registration so peers can be withdrawn on pause/disable.
+    pub async fn attach_sink(&self, sink: Arc<dyn Sink>) {
+        *self.sink.write().await = Some(sink);
+    }
+
+    /// Silences the gate and withdraws all currently advertised peers from the BPA [`Sink`].
+    pub async fn silence_and_withdraw_peers(&self) {
+        self.set_silenced(true);
+        let peers = {
+            let mut guard = self.active_peers.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        let sink_opt = self.sink.read().await.clone();
+        if let Some(sink) = sink_opt {
+            for addr in peers {
+                let _ = sink.remove_peer(&addr).await;
+            }
+        }
+    }
+
+    async fn track_peer_added(&self, addr: ClaAddress) {
+        let mut guard = self.active_peers.lock().await;
+        if !guard.contains(&addr) {
+            guard.push(addr);
+        }
+    }
+
+    async fn track_peer_removed(&self, addr: &ClaAddress) {
+        let mut guard = self.active_peers.lock().await;
+        guard.retain(|a| a != addr);
+    }
+
+    async fn record_known_peer(&self, addr: ClaAddress, node_ids: Vec<NodeId>) {
+        let mut guard = self.known_peers.lock().await;
+        if let Some(existing) = guard.iter_mut().find(|(a, _)| a == &addr) {
+            existing.1 = node_ids;
+        } else {
+            guard.push((addr, node_ids));
+        }
+    }
+
+    async fn remove_known_peer(&self, addr: &ClaAddress) {
+        let mut guard = self.known_peers.lock().await;
+        guard.retain(|(a, _)| a != addr);
+    }
+
+    /// Unsilences the gate and re-registers any known peers not currently active on the BPA [`Sink`].
+    pub async fn unsilence_and_restore_peers(&self) {
+        self.set_silenced(false);
+        let known = self.known_peers.lock().await.clone();
+        let sink_opt = self.sink.read().await.clone();
+        if let Some(sink) = sink_opt {
+            for (addr, node_ids) in known {
+                let already_active = self.active_peers.lock().await.contains(&addr);
+                if !already_active
+                    && sink
+                        .add_peer(addr.clone(), &node_ids)
+                        .await
+                        .unwrap_or(false)
+                {
+                    self.track_peer_added(addr).await;
+                }
+            }
+        }
+    }
+}
+
 /// [`Cla`] wrapper delegating all operations to `inner` while wrapping its
 /// [`Sink`] so `add_peer` and `remove_peer` notifications reach `observer`.
 pub struct ObservedCla {
@@ -39,6 +152,7 @@ pub struct ObservedCla {
     cla_type: String,
     inner: Arc<dyn Cla>,
     observer: Arc<dyn PeerObserver>,
+    gate: Arc<ClaLifecycleGate>,
 }
 
 impl ObservedCla {
@@ -60,6 +174,25 @@ impl ObservedCla {
         inner: Arc<dyn Cla>,
         observer: Arc<dyn PeerObserver>,
     ) -> Arc<dyn Cla> {
+        Self::wrap_with_gate(
+            cla_name,
+            cla_type,
+            aliases,
+            inner,
+            observer,
+            ClaLifecycleGate::new(),
+        )
+    }
+
+    /// Wraps `inner` with peer-change observation, aliases, and a shared [`ClaLifecycleGate`].
+    pub fn wrap_with_gate(
+        cla_name: impl Into<String>,
+        cla_type: impl Into<String>,
+        aliases: Vec<String>,
+        inner: Arc<dyn Cla>,
+        observer: Arc<dyn PeerObserver>,
+        gate: Arc<ClaLifecycleGate>,
+    ) -> Arc<dyn Cla> {
         let cla_name = cla_name.into();
         let cla_type = cla_type.into();
         observer.on_cla_registered(&cla_name, &cla_type, &aliases);
@@ -68,6 +201,7 @@ impl ObservedCla {
             cla_type,
             inner,
             observer,
+            gate,
         })
     }
 }
@@ -80,11 +214,14 @@ impl Cla for ObservedCla {
         node_ids: &[NodeId],
         max_bundle_size: Option<NonZeroU64>,
     ) {
+        let shared_sink: Arc<dyn Sink> = Arc::from(sink);
+        self.gate.attach_sink(shared_sink.clone()).await;
         let wrapped_sink = Box::new(ObservedClaSink {
             cla_name: self.cla_name.clone(),
             cla_type: self.cla_type.clone(),
-            inner: sink,
+            inner: shared_sink,
             observer: self.observer.clone(),
+            gate: self.gate.clone(),
         });
         self.inner
             .on_register(wrapped_sink, node_ids, max_bundle_size)
@@ -103,6 +240,9 @@ impl Cla for ObservedCla {
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> ClaResult<ForwardBundleResult> {
+        if self.gate.is_silenced() {
+            return Ok(ForwardBundleResult::NoNeighbour);
+        }
         self.observer
             .on_transfer_progress(&self.cla_name, bundle_id, 0, total_len);
         let mut metered = MeteredSegmentReceiver {
@@ -155,8 +295,9 @@ impl Receiver<Segment> for MeteredSegmentReceiver<'_> {
 struct ObservedClaSink {
     cla_name: String,
     cla_type: String,
-    inner: Box<dyn Sink>,
+    inner: Arc<dyn Sink>,
     observer: Arc<dyn PeerObserver>,
+    gate: Arc<ClaLifecycleGate>,
 }
 
 #[async_trait]
@@ -171,12 +312,22 @@ impl Sink for ObservedClaSink {
         peer_addr: Option<&ClaAddress>,
         stream: &mut dyn Receiver<Segment>,
     ) -> ClaResult<Acceptance> {
+        if self.gate.is_silenced() {
+            return Ok(Acceptance::Refused);
+        }
         self.inner.dispatch(peer_node, peer_addr, stream).await
     }
 
     async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> ClaResult<bool> {
+        self.gate
+            .record_known_peer(cla_addr.clone(), node_ids.to_vec())
+            .await;
+        if self.gate.is_silenced() {
+            return Ok(false);
+        }
         let added = self.inner.add_peer(cla_addr.clone(), node_ids).await?;
         if added {
+            self.gate.track_peer_added(cla_addr.clone()).await;
             self.observer
                 .on_peer_up(&self.cla_name, &self.cla_type, &cla_addr, node_ids);
         }
@@ -185,6 +336,8 @@ impl Sink for ObservedClaSink {
 
     async fn remove_peer(&self, cla_addr: &ClaAddress) -> ClaResult<bool> {
         let removed = self.inner.remove_peer(cla_addr).await?;
+        self.gate.track_peer_removed(cla_addr).await;
+        self.gate.remove_known_peer(cla_addr).await;
         self.observer.on_peer_down(&self.cla_name, cla_addr);
         Ok(removed)
     }
@@ -276,8 +429,9 @@ mod tests {
         let sink_rejected = ObservedClaSink {
             cla_name: "file-1".to_string(),
             cla_type: "file-cla".to_string(),
-            inner: Box::new(MockSink { accept_peer: false }),
+            inner: Arc::new(MockSink { accept_peer: false }),
             observer: observer_rejected.clone(),
+            gate: ClaLifecycleGate::new(),
         };
         assert!(
             !sink_rejected
@@ -294,8 +448,9 @@ mod tests {
         let sink_accepted = ObservedClaSink {
             cla_name: "file-1".to_string(),
             cla_type: "file-cla".to_string(),
-            inner: Box::new(MockSink { accept_peer: true }),
+            inner: Arc::new(MockSink { accept_peer: true }),
             observer: observer_accepted.clone(),
+            gate: ClaLifecycleGate::new(),
         };
         assert!(
             sink_accepted
@@ -315,8 +470,9 @@ mod tests {
         let sink = ObservedClaSink {
             cla_name: "tcpcl-1".to_string(),
             cla_type: "tcpclv4".to_string(),
-            inner: Box::new(MockSink { accept_peer: true }),
+            inner: Arc::new(MockSink { accept_peer: true }),
             observer: observer.clone(),
+            gate: ClaLifecycleGate::new(),
         };
 
         let id = Id {
@@ -334,5 +490,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(observer.transfer_completed_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_gate_blocks_dispatch_add_peer_and_withdraws_on_silence() {
+        let addr = ClaAddress::Private(hardy_bpa::Bytes::from_static(b"peer-1"));
+        let node_id: NodeId = "dtn://peer/".parse().unwrap();
+        let gate = ClaLifecycleGate::new();
+        let observer = Arc::new(CountingObserver {
+            peer_up_calls: AtomicUsize::new(0),
+            transfer_completed_calls: AtomicUsize::new(0),
+        });
+        let mock_sink: Arc<dyn Sink> = Arc::new(MockSink { accept_peer: true });
+        gate.attach_sink(mock_sink.clone()).await;
+
+        let sink = ObservedClaSink {
+            cla_name: "hqfbp-1".to_string(),
+            cla_type: "hqfbp".to_string(),
+            inner: mock_sink,
+            observer: observer.clone(),
+            gate: gate.clone(),
+        };
+
+        assert!(
+            sink.add_peer(addr.clone(), std::slice::from_ref(&node_id))
+                .await
+                .unwrap()
+        );
+        assert_eq!(gate.active_peers.lock().await.len(), 1);
+
+        gate.silence_and_withdraw_peers().await;
+        assert!(gate.is_silenced());
+        assert!(gate.active_peers.lock().await.is_empty());
+
+        assert!(
+            !sink
+                .add_peer(addr, std::slice::from_ref(&node_id))
+                .await
+                .unwrap()
+        );
+        assert_eq!(observer.peer_up_calls.load(Ordering::SeqCst), 1);
+
+        struct EmptyReceiver;
+        #[async_trait]
+        impl Receiver<Segment> for EmptyReceiver {
+            async fn recv(&mut self) -> std::result::Result<Segment, hardy_bpa::stream::RecvError> {
+                Ok(Segment::Final(hardy_bpa::Bytes::new()))
+            }
+        }
+        let mut rx = EmptyReceiver;
+        let acc = sink.dispatch(Some(&node_id), None, &mut rx).await.unwrap();
+        assert!(matches!(acc, Acceptance::Refused));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_gate_records_silenced_peers_and_restores_on_unsilence() {
+        let addr = ClaAddress::Private(hardy_bpa::Bytes::from_static(b"static-peer"));
+        let node_id: NodeId = "dtn://static-peer/".parse().unwrap();
+        let gate = ClaLifecycleGate::new_silenced();
+        let observer = Arc::new(CountingObserver {
+            peer_up_calls: AtomicUsize::new(0),
+            transfer_completed_calls: AtomicUsize::new(0),
+        });
+        let mock_sink: Arc<dyn Sink> = Arc::new(MockSink { accept_peer: true });
+        gate.attach_sink(mock_sink.clone()).await;
+
+        let sink = ObservedClaSink {
+            cla_name: "ltp-1".to_string(),
+            cla_type: "ltp".to_string(),
+            inner: mock_sink,
+            observer,
+            gate: gate.clone(),
+        };
+
+        // Registered while silenced: suppressed from BPA, but recorded in known_peers.
+        assert!(
+            !sink
+                .add_peer(addr.clone(), std::slice::from_ref(&node_id))
+                .await
+                .unwrap()
+        );
+        assert!(gate.active_peers.lock().await.is_empty());
+        assert_eq!(gate.known_peers.lock().await.len(), 1);
+
+        // Unsilence restores the static peer to active_peers.
+        gate.unsilence_and_restore_peers().await;
+        assert!(!gate.is_silenced());
+        assert_eq!(gate.active_peers.lock().await.as_slice(), &[addr.clone()]);
+
+        // Silence withdraws from active_peers, then unsilence restores again.
+        gate.silence_and_withdraw_peers().await;
+        assert!(gate.is_silenced());
+        assert!(gate.active_peers.lock().await.is_empty());
+
+        gate.unsilence_and_restore_peers().await;
+        assert!(!gate.is_silenced());
+        assert_eq!(gate.active_peers.lock().await.as_slice(), &[addr]);
     }
 }
