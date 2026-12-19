@@ -16,3 +16,4 @@ Introduce `GrpcSecurityGateway`, OPA Rego PBAC policy evaluation (`regorus`), an
 ## Consequences
 - Local unauthenticated processes cannot bypass `GrpcSecurityGateway` to spoof CLAs, services, or routing agents over loopback.
 - Unix Domain Sockets (`0660`) and Bearer token authentication + Rego PBAC are enforced end-to-end by default (`[grpc.auth].enabled = true`) on `127.0.0.1:50051`.
+- See [ADR 0006](0006-default-grpc-uds-and-client-discovery.md) for default Unix Domain Socket path resolution, stale-socket hygiene, and loopback client auto-discovery.

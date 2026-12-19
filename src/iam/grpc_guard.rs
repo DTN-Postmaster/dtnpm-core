@@ -5,10 +5,9 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::net::SocketAddr;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +38,25 @@ type GuardBody = Either<Incoming, Empty<Bytes>>;
 
 const GATE_TICKET_TTL: Duration = Duration::from_secs(10);
 const MAX_GATE_TICKETS: usize = 256;
+
+/// Default TCP port for the `dtnpm` gRPC application interface.
+pub const DEFAULT_GRPC_PORT: u16 = 50051;
+
+/// Maximum safe byte length for Unix Domain Socket paths (`sockaddr_un.sun_path`).
+///
+/// Linux allows 107 bytes (+ NUL) and macOS/BSD allow 103 bytes (+ NUL); capping at
+/// 100 bytes guarantees portability across all Unix targets.
+pub const MAX_UNIX_SOCKET_PATH_LEN: usize = 100;
+
+/// Canonical systemd runtime socket path (`RuntimeDirectory=dtnpm`).
+pub const SYSTEM_GRPC_SOCKET_PATH: &str = "/run/dtnpm/dtnpm.sock";
+
+#[cfg(unix)]
+const SYSTEM_GRPC_SOCKET_DIR: &str = "/run/dtnpm";
+#[cfg(unix)]
+const DEFAULT_SOCKET_SUBDIR: &str = "dtnpm";
+#[cfg(unix)]
+const DEFAULT_SOCKET_FILENAME: &str = "dtnpm.sock";
 
 /// Classification of BPA registration operations authorized by [`GrpcSecurityGateway`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,7 +376,340 @@ fn parse_octal_mode(mode_str: &str) -> u32 {
     if trimmed.is_empty() {
         return 0o660;
     }
-    u32::from_str_radix(trimmed, 8).unwrap_or(0o660)
+    u32::from_str_radix(trimmed, 8).unwrap_or(0o660) & 0o777
+}
+
+#[cfg(unix)]
+fn unix_socket_path_fits(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let len = path.as_os_str().as_bytes().len();
+    len > 0 && len <= MAX_UNIX_SOCKET_PATH_LEN
+}
+
+#[cfg(unix)]
+fn valid_absolute_dir(raw: Option<&OsStr>) -> Option<&Path> {
+    let raw = raw?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(unix)]
+fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    tempfile::Builder::new()
+        .prefix(".dtnpm-write-probe-")
+        .tempfile_in(dir)
+        .is_ok()
+}
+
+#[cfg(unix)]
+fn xdg_runtime_socket_path(xdg_runtime_dir: Option<&OsStr>) -> Option<PathBuf> {
+    let runtime_dir = valid_absolute_dir(xdg_runtime_dir)?;
+    let candidate = runtime_dir
+        .join(DEFAULT_SOCKET_SUBDIR)
+        .join(DEFAULT_SOCKET_FILENAME);
+    unix_socket_path_fits(&candidate).then_some(candidate)
+}
+
+#[cfg(unix)]
+fn default_grpc_socket_path_with(
+    xdg_runtime_dir: Option<&OsStr>,
+    system_run_dir: &Path,
+    data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(candidate) = xdg_runtime_socket_path(xdg_runtime_dir) {
+        return Some(candidate);
+    }
+
+    if is_dir_writable(system_run_dir) {
+        let candidate = system_run_dir.join(DEFAULT_SOCKET_FILENAME);
+        if unix_socket_path_fits(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(dir) = data_dir
+        && !dir.as_os_str().is_empty()
+    {
+        let candidate = dir.join(DEFAULT_SOCKET_FILENAME);
+        if unix_socket_path_fits(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// Resolves the default Unix Domain Socket path for a local `dtnpm` server (ADR 0006).
+///
+/// Priority order on Unix:
+/// 1. `$XDG_RUNTIME_DIR/dtnpm/dtnpm.sock` (when `XDG_RUNTIME_DIR` is non-empty and absolute)
+/// 2. `/run/dtnpm/dtnpm.sock` (when `/run/dtnpm` exists and is writable)
+/// 3. `<data_dir>/dtnpm.sock` (when total path byte length `<= MAX_UNIX_SOCKET_PATH_LEN`)
+///
+/// Returns `None` if no safe path fits within `sockaddr_un.sun_path` or on non-Unix platforms.
+#[must_use]
+pub fn default_grpc_socket_path(data_dir: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        default_grpc_socket_path_with(
+            xdg_runtime_dir.as_deref(),
+            Path::new(SYSTEM_GRPC_SOCKET_DIR),
+            data_dir,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        None
+    }
+}
+
+/// Returns ordered candidate Unix Domain Socket paths probed by local gRPC clients
+/// when auto-discovering a running `dtnpm` daemon on the default loopback endpoint.
+///
+/// Order on Unix:
+/// 1. `$XDG_RUNTIME_DIR/dtnpm/dtnpm.sock` (when `xdg_runtime_dir` is non-empty and absolute)
+/// 2. `/run/dtnpm/dtnpm.sock`
+/// 3. `$XDG_DATA_HOME/dtnpm/dtnpm.sock` (when `xdg_data_home` is non-empty and absolute),
+///    otherwise `$HOME/.local/share/dtnpm/dtnpm.sock` (when `home` is non-empty and absolute)
+///
+/// Always returns an empty list on non-Unix platforms.
+#[must_use]
+pub fn default_grpc_socket_candidates(
+    xdg_runtime_dir: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        let mut candidates = Vec::with_capacity(3);
+
+        if let Some(candidate) = xdg_runtime_socket_path(xdg_runtime_dir) {
+            candidates.push(candidate);
+        }
+
+        let system_candidate = PathBuf::from(SYSTEM_GRPC_SOCKET_PATH);
+        if unix_socket_path_fits(&system_candidate) && !candidates.contains(&system_candidate) {
+            candidates.push(system_candidate);
+        }
+
+        let data_candidate = valid_absolute_dir(xdg_data_home)
+            .map(|dir| {
+                dir.join(DEFAULT_SOCKET_SUBDIR)
+                    .join(DEFAULT_SOCKET_FILENAME)
+            })
+            .or_else(|| {
+                valid_absolute_dir(home).map(|dir| {
+                    dir.join(".local")
+                        .join("share")
+                        .join(DEFAULT_SOCKET_SUBDIR)
+                        .join(DEFAULT_SOCKET_FILENAME)
+                })
+            });
+
+        if let Some(candidate) = data_candidate
+            && unix_socket_path_fits(&candidate)
+            && !candidates.contains(&candidate)
+        {
+            candidates.push(candidate);
+        }
+
+        candidates
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, xdg_data_home, home);
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+fn is_live_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    if !unix_socket_path_fits(path) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+#[cfg(unix)]
+fn discover_live_grpc_socket(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|candidate| is_live_unix_socket(candidate))
+        .cloned()
+}
+
+/// Probes default Unix Domain Socket locations in ADR 0006 priority order and returns
+/// the first existing non-symlink Unix socket that accepts a live connection.
+///
+/// Always returns `None` on non-Unix platforms.
+#[must_use]
+pub fn discover_default_grpc_socket() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+        let home = std::env::var_os("HOME");
+        let candidates = default_grpc_socket_candidates(
+            xdg_runtime_dir.as_deref(),
+            xdg_data_home.as_deref(),
+            home.as_deref(),
+        );
+        discover_live_grpc_socket(&candidates)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn is_default_grpc_port_str(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && !port_str.starts_with('0')
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>() == Ok(DEFAULT_GRPC_PORT)
+}
+
+/// Returns `true` iff `raw_endpoint` targets the default plaintext loopback gRPC endpoint
+/// (`127.0.0.1`, `localhost`, or `[::1]` on port `50051`, with optional `http://` scheme
+/// and optional trailing `/`).
+///
+/// Non-default ports, remote hosts, explicit `https://` / non-HTTP schemes, and malformed
+/// endpoints return `false` so client UDS auto-discovery never hijacks isolated multi-node
+/// tests or remote connections.
+#[must_use]
+pub fn is_default_loopback_grpc_endpoint(raw_endpoint: &str) -> bool {
+    let trimmed = raw_endpoint.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let rest = if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        trimmed.get(7..).unwrap_or("")
+    } else if trimmed.contains("://") {
+        return false;
+    } else {
+        trimmed
+    };
+
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((host, port_str)) = after_open.split_once("]:") else {
+            return false;
+        };
+        if !is_default_grpc_port_str(port_str) {
+            return false;
+        }
+        return host.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+
+    let Some((host, port_str)) = authority.split_once(':') else {
+        return false;
+    };
+    if !is_default_grpc_port_str(port_str) {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost") || host.parse::<Ipv4Addr>() == Ok(Ipv4Addr::LOCALHOST)
+}
+
+#[cfg(unix)]
+fn prepare_unix_socket_for_bind(sock_path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+
+    let path_len = sock_path.as_os_str().as_bytes().len();
+    if path_len > MAX_UNIX_SOCKET_PATH_LEN {
+        anyhow::bail!(
+            "gRPC Unix Domain Socket path '{}' is {} bytes, exceeding the {}-byte maximum for sockaddr_un.sun_path",
+            sock_path.display(),
+            path_len,
+            MAX_UNIX_SOCKET_PATH_LEN
+        );
+    }
+
+    if let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to create parent directory '{}' for gRPC Unix Domain Socket: {e}",
+                    parent.display()
+                )
+            })?;
+    }
+
+    match std::fs::symlink_metadata(sock_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                anyhow::bail!(
+                    "Refusing to remove non-socket path '{}' when binding gRPC Unix Domain Socket",
+                    sock_path.display()
+                );
+            }
+            match std::os::unix::net::UnixStream::connect(sock_path) {
+                Ok(_) => {
+                    anyhow::bail!(
+                        "gRPC Unix Domain Socket '{}' is already in use by a live daemon",
+                        sock_path.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    warn!(
+                        socket = %sock_path.display(),
+                        "Removing stale gRPC Unix Domain Socket before rebinding"
+                    );
+                    match std::fs::remove_file(sock_path) {
+                        Ok(()) => {}
+                        Err(rem_err) if rem_err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(rem_err) => {
+                            return Err(anyhow::anyhow!(
+                                "Failed to remove stale gRPC Unix Domain Socket '{}': {rem_err}",
+                                sock_path.display()
+                            ));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    anyhow::bail!(
+                        "Unable to verify whether existing gRPC Unix Domain Socket '{}' is stale: {e}",
+                        sock_path.display()
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "Failed to inspect gRPC Unix Domain Socket path '{}': {e}",
+                sock_path.display()
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -434,10 +785,56 @@ impl GrpcSecurityGateway {
         registration_gate: Option<Arc<GrpcRegistrationGate>>,
         cancel: CancellationToken,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let mut active_socket_path: Option<PathBuf> = None;
+        let tcp_listener = if auth_cfg.enabled {
+            Some(TcpListener::bind(public_tcp_addr).await?)
+        } else {
+            None
+        };
 
-        if auth_cfg.enabled {
-            let tcp_listener = TcpListener::bind(public_tcp_addr).await?;
+        #[cfg(unix)]
+        let bound_uds = if let Some(sock_path) = auth_cfg
+            .socket_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            prepare_unix_socket_for_bind(sock_path)?;
+            let uds_listener = UnixListener::bind(sock_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to bind gRPC Unix Domain Socket '{}': {e}",
+                    sock_path.display()
+                )
+            })?;
+            if let Err(e) = apply_unix_socket_permissions(sock_path, &auth_cfg) {
+                let _ = std::fs::remove_file(sock_path);
+                return Err(e);
+            }
+            let bound_inode = std::fs::symlink_metadata(sock_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            Some((uds_listener, sock_path.to_path_buf(), bound_inode))
+        } else {
+            None
+        };
+
+        #[cfg(unix)]
+        let active_socket_path = bound_uds.as_ref().map(|(_, path, _)| path.clone());
+        #[cfg(not(unix))]
+        let active_socket_path: Option<PathBuf> = None;
+
+        #[cfg(not(unix))]
+        if auth_cfg
+            .socket_path
+            .as_deref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            warn!(
+                "gRPC Unix Domain Socket listener is only supported on Unix platforms; ignoring socket_path"
+            );
+        }
+
+        if let Some(tcp_listener) = tcp_listener {
             info!(
                 "gRPC authenticated TCP gateway listening on {} -> {}",
                 public_tcp_addr, internal_grpc_addr
@@ -492,23 +889,12 @@ impl GrpcSecurityGateway {
         }
 
         #[cfg(unix)]
-        if let Some(ref sock_path) = auth_cfg.socket_path {
-            if let Some(parent) = sock_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            if sock_path.exists() {
-                let _ = std::fs::remove_file(sock_path);
-            }
-            let uds_listener = UnixListener::bind(sock_path)?;
-            apply_unix_socket_permissions(sock_path, &auth_cfg)?;
+        if let Some((uds_listener, sock_path, bound_inode)) = bound_uds {
             info!(
-                "gRPC Unix Domain Socket listener bound at {} -> {}",
+                "gRPC Unix Domain Socket listening on {} -> {}",
                 sock_path.display(),
                 internal_grpc_addr
             );
-            active_socket_path = Some(sock_path.clone());
 
             let cfg_clone = auth_cfg.clone();
             let callsign_clone = station_callsign;
@@ -516,13 +902,21 @@ impl GrpcSecurityGateway {
             let storage_clone = internal_storage;
             let gate_clone = registration_gate;
             let cancel_clone = cancel;
-            let sock_cleanup = sock_path.clone();
+            let sock_cleanup = sock_path;
 
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = cancel_clone.cancelled() => {
-                            let _ = std::fs::remove_file(&sock_cleanup);
+                            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                            if std::fs::symlink_metadata(&sock_cleanup).is_ok_and(|meta| {
+                                meta.file_type().is_socket()
+                                    && bound_inode.is_none_or(|(dev, ino)| {
+                                        meta.dev() == dev && meta.ino() == ino
+                                    })
+                            }) {
+                                let _ = std::fs::remove_file(&sock_cleanup);
+                            }
                             break;
                         }
                         accept_res = uds_listener.accept() => {
@@ -558,13 +952,6 @@ impl GrpcSecurityGateway {
                     }
                 }
             });
-        }
-
-        #[cfg(not(unix))]
-        if auth_cfg.socket_path.is_some() {
-            warn!(
-                "gRPC Unix Domain Socket listener is only supported on Unix platforms; ignoring socket_path"
-            );
         }
 
         Ok(active_socket_path)
@@ -707,9 +1094,17 @@ fn parse_tcp_host_port(endpoint: &str) -> String {
     stripped.split('/').next().unwrap_or(stripped).to_string()
 }
 
-/// Resolves optional `token` / `socket_path` (falling back to `DTN_HDY_TOKEN` and `DTN_HDY_SOCKET`).
+/// Resolves optional `token` / `socket_path` (falling back to `DTN_HDY_TOKEN`, `DTN_HDY_SOCKET`,
+/// and automatic loopback UDS discovery on Unix per ADR 0006).
 ///
-/// When either a Bearer token or a Unix Domain Socket path is provided, this spawns a local
+/// Precedence:
+/// 1. Explicit `socket_path` (`--socket`)
+/// 2. `DTN_HDY_SOCKET` environment variable
+/// 3. Explicit Bearer token (`token` / `DTN_HDY_TOKEN`) over TCP
+/// 4. Automatic UDS discovery when targeting loopback (`127.0.0.1`, `localhost`, `[::1]`)
+///    on default port `50051`
+///
+/// When either a Bearer token or a Unix Domain Socket path is resolved, this spawns a local
 /// ephemeral HTTP/2 bridge on `127.0.0.1:0` so [`hardy_proto::client::RemoteBpa`] can transmit
 /// `Authorization: Bearer <token>` and/or connect over UDS transparently.
 pub fn prepare_grpc_endpoint(
@@ -717,28 +1112,65 @@ pub fn prepare_grpc_endpoint(
     token: Option<&str>,
     socket_path: Option<&str>,
 ) -> anyhow::Result<(String, Option<GrpcBridgeGuard>)> {
+    let env_token = std::env::var("DTN_HDY_TOKEN").ok();
+    let env_socket = std::env::var("DTN_HDY_SOCKET").ok();
+    prepare_grpc_endpoint_with(
+        raw_endpoint,
+        token,
+        socket_path,
+        env_token,
+        env_socket,
+        discover_default_grpc_socket,
+    )
+}
+
+fn prepare_grpc_endpoint_with<F>(
+    raw_endpoint: &str,
+    token: Option<&str>,
+    socket_path: Option<&str>,
+    env_token: Option<String>,
+    env_socket: Option<String>,
+    discover_socket: F,
+) -> anyhow::Result<(String, Option<GrpcBridgeGuard>)>
+where
+    F: FnOnce() -> Option<PathBuf>,
+{
     let resolved_token = token
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            std::env::var("DTN_HDY_TOKEN")
-                .ok()
+            env_token
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
 
-    let resolved_socket = socket_path
+    let explicit_socket = socket_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("DTN_HDY_SOCKET")
-                .ok()
+            env_socket
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         });
+
+    let resolved_socket = if explicit_socket.is_some() {
+        explicit_socket
+    } else if resolved_token.is_none() && is_default_loopback_grpc_endpoint(raw_endpoint) {
+        let discovered = discover_socket();
+        if let Some(ref sock) = discovered {
+            debug!(
+                socket = %sock.display(),
+                endpoint = %raw_endpoint,
+                "Auto-discovered local gRPC Unix Domain Socket"
+            );
+        }
+        discovered
+    } else {
+        None
+    };
 
     if resolved_token.is_none() && resolved_socket.is_none() {
         return Ok((raw_endpoint.to_string(), None));
@@ -1114,5 +1546,645 @@ mod tests {
         assert!(res.is_ok(), "UDS CLA registration must succeed: {:?}", res);
 
         cancel.cancel();
+    }
+
+    #[test]
+    fn test_is_default_loopback_grpc_endpoint() {
+        let valid_cases = [
+            "http://127.0.0.1:50051",
+            "HTTP://127.0.0.1:50051",
+            "http://127.0.0.1:50051/",
+            "  http://127.0.0.1:50051/  ",
+            "127.0.0.1:50051",
+            "127.0.0.1:50051/",
+            "http://[::1]:50051",
+            "http://[::1]:50051/",
+            "[::1]:50051",
+            "[::1]:50051/",
+            "http://[0:0:0:0:0:0:0:1]:50051",
+            "http://localhost:50051",
+            "http://LOCALHOST:50051",
+            "http://LocalHost:50051/",
+            "localhost:50051",
+            "LOCALHOST:50051/",
+        ];
+        for endpoint in valid_cases {
+            assert!(
+                is_default_loopback_grpc_endpoint(endpoint),
+                "expected loopback default endpoint to match: {endpoint}"
+            );
+        }
+
+        let rejected_cases = [
+            "",
+            "   ",
+            "http://127.0.0.1:41234",
+            "http://127.0.0.1:50052",
+            "http://localhost:50052",
+            "http://[::1]:50052",
+            "127.0.0.1:80",
+            "http://127.0.0.1",
+            "http://localhost",
+            "http://[::1]",
+            "http://192.168.1.50:50051",
+            "http://example.com:50051",
+            "http://0.0.0.0:50051",
+            "http://[::]:50051",
+            "http://[::2]:50051",
+            "http://127.0.0.2:50051",
+            "https://127.0.0.1:50051",
+            "HTTPS://localhost:50051",
+            "unix:///run/dtnpm/dtnpm.sock",
+            "grpc://127.0.0.1:50051",
+            "http://127.0.0.1:50051/extra",
+            "http://127.0.0.1:50051//",
+            "http://user@127.0.0.1:50051",
+            "http://user:pass@127.0.0.1:50051",
+            "http://127.0.0.1:+50051",
+            "http://127.0.0.1:050051",
+            "::1:50051",
+            "[127.0.0.1]:50051",
+            "http://[::1]:50051:80",
+            "http://ééééééé",
+            "éééé",
+        ];
+        for endpoint in rejected_cases {
+            assert!(
+                !is_default_loopback_grpc_endpoint(endpoint),
+                "expected non-default/invalid endpoint to be rejected: {endpoint}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_default_grpc_socket_path_priority() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::Builder::new().prefix("dtn-").tempdir()?;
+        let runtime_dir = temp.path().join("rt");
+        let sys_run_dir = temp.path().join("sys");
+        let missing_sys_dir = temp.path().join("missing-sys");
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&sys_run_dir)?;
+
+        // Priority 1: valid absolute XDG_RUNTIME_DIR wins over writable system dir and data_dir.
+        let p1 = default_grpc_socket_path_with(
+            Some(runtime_dir.as_os_str()),
+            &sys_run_dir,
+            Some(&data_dir),
+        );
+        assert_eq!(p1, Some(runtime_dir.join("dtnpm").join("dtnpm.sock")));
+
+        // Relative or empty XDG_RUNTIME_DIR is ignored -> falls back to Priority 2 (writable sys dir).
+        let p2_empty =
+            default_grpc_socket_path_with(Some(OsStr::new("")), &sys_run_dir, Some(&data_dir));
+        assert_eq!(p2_empty, Some(sys_run_dir.join("dtnpm.sock")));
+
+        let p2_rel = default_grpc_socket_path_with(
+            Some(OsStr::new("relative/runtime")),
+            &sys_run_dir,
+            Some(&data_dir),
+        );
+        assert_eq!(p2_rel, Some(sys_run_dir.join("dtnpm.sock")));
+
+        // Overlong XDG_RUNTIME_DIR is skipped -> falls back to Priority 2.
+        let overlong_rt = format!("/{}", "a".repeat(MAX_UNIX_SOCKET_PATH_LEN));
+        let p2_long = default_grpc_socket_path_with(
+            Some(OsStr::new(&overlong_rt)),
+            &sys_run_dir,
+            Some(&data_dir),
+        );
+        assert_eq!(p2_long, Some(sys_run_dir.join("dtnpm.sock")));
+
+        // Missing system dir -> falls back to Priority 3 (<data_dir>/dtnpm.sock).
+        let p3 = default_grpc_socket_path_with(None, &missing_sys_dir, Some(&data_dir));
+        assert_eq!(p3, Some(data_dir.join("dtnpm.sock")));
+
+        // Regular file at system dir path is not a writable directory -> falls back to Priority 3.
+        let file_not_dir = temp.path().join("not-a-dir");
+        std::fs::write(&file_not_dir, b"x")?;
+        let p3_file = default_grpc_socket_path_with(None, &file_not_dir, Some(&data_dir));
+        assert_eq!(p3_file, Some(data_dir.join("dtnpm.sock")));
+
+        // Read-only system dir (0500) falls back to Priority 3 for non-root processes.
+        let ro_sys_dir = temp.path().join("ro-sys");
+        std::fs::create_dir_all(&ro_sys_dir)?;
+        std::fs::set_permissions(&ro_sys_dir, std::fs::Permissions::from_mode(0o500))?;
+        let is_writable_ro = is_dir_writable(&ro_sys_dir);
+        if !is_writable_ro {
+            let p3_ro = default_grpc_socket_path_with(None, &ro_sys_dir, Some(&data_dir));
+            assert_eq!(p3_ro, Some(data_dir.join("dtnpm.sock")));
+        }
+        std::fs::set_permissions(&ro_sys_dir, std::fs::Permissions::from_mode(0o700))?;
+
+        // Priority 3 sun_path length boundary: exact 100 bytes allowed, 101 bytes skipped (None).
+        let suffix_len = "/dtnpm.sock".len();
+        let exact_dir_str = format!("/{}", "d".repeat(MAX_UNIX_SOCKET_PATH_LEN - suffix_len - 1));
+        let exact_dir = PathBuf::from(&exact_dir_str);
+        let p3_exact = default_grpc_socket_path_with(None, &missing_sys_dir, Some(&exact_dir));
+        assert_eq!(p3_exact, Some(exact_dir.join("dtnpm.sock")));
+        assert_eq!(
+            p3_exact.as_ref().map(|p| p.as_os_str().len()),
+            Some(MAX_UNIX_SOCKET_PATH_LEN)
+        );
+
+        let too_long_dir = PathBuf::from(format!(
+            "/{}",
+            "d".repeat(MAX_UNIX_SOCKET_PATH_LEN - suffix_len)
+        ));
+        let p3_too_long =
+            default_grpc_socket_path_with(None, &missing_sys_dir, Some(&too_long_dir));
+        assert_eq!(p3_too_long, None);
+
+        // No Priority 1/2 and empty/None data_dir -> None.
+        assert_eq!(
+            default_grpc_socket_path_with(None, &missing_sys_dir, None),
+            None
+        );
+        assert_eq!(
+            default_grpc_socket_path_with(None, &missing_sys_dir, Some(Path::new(""))),
+            None
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_default_grpc_socket_candidates_order() {
+        // All set -> XDG_RUNTIME_DIR, /run/dtnpm, XDG_DATA_HOME (ignoring HOME).
+        let all = default_grpc_socket_candidates(
+            Some(OsStr::new("/run/user/1000")),
+            Some(OsStr::new("/srv/data")),
+            Some(OsStr::new("/home/op")),
+        );
+        assert_eq!(
+            all,
+            vec![
+                PathBuf::from("/run/user/1000/dtnpm/dtnpm.sock"),
+                PathBuf::from(SYSTEM_GRPC_SOCKET_PATH),
+                PathBuf::from("/srv/data/dtnpm/dtnpm.sock"),
+            ]
+        );
+
+        // Unset or relative XDG_DATA_HOME falls back to $HOME/.local/share/dtnpm/dtnpm.sock.
+        let home_fallback = default_grpc_socket_candidates(
+            None,
+            Some(OsStr::new("relative/data")),
+            Some(OsStr::new("/home/op")),
+        );
+        assert_eq!(
+            home_fallback,
+            vec![
+                PathBuf::from(SYSTEM_GRPC_SOCKET_PATH),
+                PathBuf::from("/home/op/.local/share/dtnpm/dtnpm.sock"),
+            ]
+        );
+
+        // Deduplicates when XDG_RUNTIME_DIR == /run.
+        let dedup = default_grpc_socket_candidates(Some(OsStr::new("/run")), None, None);
+        assert_eq!(dedup, vec![PathBuf::from(SYSTEM_GRPC_SOCKET_PATH)]);
+
+        // Overlong paths are omitted.
+        let overlong = format!("/{}", "x".repeat(MAX_UNIX_SOCKET_PATH_LEN));
+        let filtered = default_grpc_socket_candidates(
+            Some(OsStr::new(&overlong)),
+            Some(OsStr::new(&overlong)),
+            Some(OsStr::new("/home/op")),
+        );
+        assert_eq!(filtered, vec![PathBuf::from(SYSTEM_GRPC_SOCKET_PATH)]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_uds_hygiene_stale_live_non_socket_symlink_and_length() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::Builder::new().prefix("dtn-").tempdir()?;
+        let policy = Arc::new(PolicyEngine::load(None)?);
+        let dummy_internal: SocketAddr = "127.0.0.1:0".parse()?;
+
+        // 1. Empty socket_path ("") disables UDS binding cleanly.
+        let empty_cancel = CancellationToken::new();
+        let empty_cfg = GrpcAuthConfig {
+            enabled: false,
+            allow_unauthenticated_non_loopback: false,
+            socket_path: Some(PathBuf::from("")),
+            socket_group: None,
+            socket_mode: "0600".to_string(),
+            tokens: Vec::new(),
+        };
+        let bound_empty = GrpcSecurityGateway::start(
+            dummy_internal,
+            dummy_internal,
+            empty_cfg,
+            None,
+            policy.clone(),
+            None,
+            empty_cancel.clone(),
+        )
+        .await?;
+        assert_eq!(bound_empty, None);
+        empty_cancel.cancel();
+
+        // 2. Overlong socket_path (> 100 bytes) is rejected cleanly.
+        let overlong_path = temp.path().join(format!("{}.sock", "s".repeat(100)));
+        let long_err = prepare_unix_socket_for_bind(&overlong_path);
+        assert!(
+            long_err.is_err(),
+            "socket path exceeding MAX_UNIX_SOCKET_PATH_LEN must be rejected"
+        );
+
+        // 3. Regular file is NEVER unlinked and returns error.
+        let regular_path = temp.path().join("regular.sock");
+        std::fs::write(&regular_path, b"do-not-delete")?;
+        let reg_res = prepare_unix_socket_for_bind(&regular_path);
+        assert!(reg_res.is_err(), "regular file must not be overwritten");
+        assert_eq!(std::fs::read(&regular_path)?, b"do-not-delete");
+
+        // 4. Directory at socket path is NEVER unlinked and returns error.
+        let dir_as_sock = temp.path().join("dir.sock");
+        std::fs::create_dir(&dir_as_sock)?;
+        let dir_res = prepare_unix_socket_for_bind(&dir_as_sock);
+        assert!(dir_res.is_err(), "directory must not be overwritten");
+        assert!(dir_as_sock.is_dir());
+
+        // 5. Symlink (even pointing to a stale socket) is NEVER unlinked and returns error.
+        let stale_target = temp.path().join("target.sock");
+        {
+            let _stale_listener = std::os::unix::net::UnixListener::bind(&stale_target)?;
+        }
+        let symlink_path = temp.path().join("link.sock");
+        symlink(&stale_target, &symlink_path)?;
+        let link_res = prepare_unix_socket_for_bind(&symlink_path);
+        assert!(link_res.is_err(), "symlink must not be unlinked");
+        assert!(
+            std::fs::symlink_metadata(&symlink_path)?
+                .file_type()
+                .is_symlink()
+        );
+
+        // 6. Missing parent directory is created with 0700; existing parent directory mode is preserved.
+        let new_parent = temp.path().join("private-rt");
+        let new_sock = new_parent.join("dtnpm.sock");
+        let cancel_priv = CancellationToken::new();
+        let priv_cfg = GrpcAuthConfig {
+            enabled: false,
+            allow_unauthenticated_non_loopback: false,
+            socket_path: Some(new_sock.clone()),
+            socket_group: None,
+            socket_mode: "0600".to_string(),
+            tokens: Vec::new(),
+        };
+        let bound_priv = GrpcSecurityGateway::start(
+            dummy_internal,
+            dummy_internal,
+            priv_cfg,
+            None,
+            policy.clone(),
+            None,
+            cancel_priv.clone(),
+        )
+        .await?;
+        assert_eq!(bound_priv, Some(new_sock.clone()));
+        assert_eq!(
+            std::fs::metadata(&new_parent)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&new_sock)?.permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 7. Active live daemon socket is REFUSED (not hijacked) and stays connectable.
+        let hijack_cancel = CancellationToken::new();
+        let hijack_cfg = GrpcAuthConfig {
+            enabled: false,
+            allow_unauthenticated_non_loopback: false,
+            socket_path: Some(new_sock.clone()),
+            socket_group: None,
+            socket_mode: "0600".to_string(),
+            tokens: Vec::new(),
+        };
+        let hijack_res = GrpcSecurityGateway::start(
+            dummy_internal,
+            dummy_internal,
+            hijack_cfg,
+            None,
+            policy.clone(),
+            None,
+            hijack_cancel.clone(),
+        )
+        .await;
+        assert!(
+            hijack_res.is_err(),
+            "binding over an active live daemon socket must fail"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&new_sock).is_ok(),
+            "live daemon socket must remain intact after refused bind"
+        );
+        hijack_cancel.cancel();
+        cancel_priv.cancel();
+
+        // 8. Existing parent directory permissions (0750) are preserved untouched,
+        //    and a stale dead socket inside it is cleaned up and rebound.
+        let existing_parent = temp.path().join("sys-rt");
+        std::fs::create_dir(&existing_parent)?;
+        std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o750))?;
+        let stale_sock = existing_parent.join("dtnpm.sock");
+        {
+            let _dead_listener = std::os::unix::net::UnixListener::bind(&stale_sock)?;
+        }
+        assert!(std::os::unix::net::UnixStream::connect(&stale_sock).is_err());
+
+        let cancel_rebind = CancellationToken::new();
+        let rebind_cfg = GrpcAuthConfig {
+            enabled: false,
+            allow_unauthenticated_non_loopback: false,
+            socket_path: Some(stale_sock.clone()),
+            socket_group: None,
+            socket_mode: "0660".to_string(),
+            tokens: Vec::new(),
+        };
+        let rebound = GrpcSecurityGateway::start(
+            dummy_internal,
+            dummy_internal,
+            rebind_cfg,
+            None,
+            policy,
+            None,
+            cancel_rebind.clone(),
+        )
+        .await?;
+        assert_eq!(rebound, Some(stale_sock.clone()));
+        assert_eq!(
+            std::fs::metadata(&existing_parent)?.permissions().mode() & 0o777,
+            0o750
+        );
+        assert!(std::os::unix::net::UnixStream::connect(&stale_sock).is_ok());
+
+        cancel_rebind.cancel();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_discover_live_grpc_socket_skips_bad_and_picks_first_live() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::Builder::new().prefix("dtn-").tempdir()?;
+        let missing_path = temp.path().join("missing.sock");
+        let regular_path = temp.path().join("regular.sock");
+        std::fs::write(&regular_path, b"not-a-socket")?;
+
+        let stale_path = temp.path().join("stale.sock");
+        {
+            let _dead = std::os::unix::net::UnixListener::bind(&stale_path)?;
+        }
+
+        let live_first = temp.path().join("live1.sock");
+        let _listener_first = std::os::unix::net::UnixListener::bind(&live_first)?;
+
+        let symlink_to_live = temp.path().join("symlink.sock");
+        symlink(&live_first, &symlink_to_live)?;
+
+        let live_second = temp.path().join("live2.sock");
+        let _listener_second = std::os::unix::net::UnixListener::bind(&live_second)?;
+
+        // Only bad candidates -> None.
+        let none_found = discover_live_grpc_socket(&[
+            missing_path.clone(),
+            regular_path.clone(),
+            symlink_to_live.clone(),
+            stale_path.clone(),
+        ]);
+        assert_eq!(none_found, None);
+
+        // Mixed candidates -> skips missing, regular, symlink, stale and picks live_first.
+        let found = discover_live_grpc_socket(&[
+            missing_path,
+            regular_path,
+            symlink_to_live,
+            stale_path,
+            live_first.clone(),
+            live_second,
+        ]);
+        assert_eq!(found, Some(live_first));
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prepare_grpc_endpoint_auto_discovery_and_precedence() -> anyhow::Result<()> {
+        let temp = tempfile::Builder::new().prefix("dtn-").tempdir()?;
+        let stale_sock = temp.path().join("stale.sock");
+        {
+            let _dead = std::os::unix::net::UnixListener::bind(&stale_sock)?;
+        }
+        let live_sock = temp.path().join("live.sock");
+
+        // 1. Explicit token suppresses auto-discovery.
+        let probed = AtomicBool::new(false);
+        let (ep_tok, guard_tok) = prepare_grpc_endpoint_with(
+            "http://127.0.0.1:50051",
+            Some("secret-token"),
+            None,
+            None,
+            None,
+            || {
+                probed.store(true, Ordering::Relaxed);
+                Some(live_sock.clone())
+            },
+        )?;
+        assert!(
+            !probed.load(Ordering::Relaxed),
+            "token must suppress UDS auto-discovery"
+        );
+        assert!(guard_tok.is_some());
+        assert_ne!(ep_tok, "http://127.0.0.1:50051");
+        drop(guard_tok);
+
+        // 2. Environment token suppresses auto-discovery.
+        let probed = AtomicBool::new(false);
+        let (_ep_env_tok, guard_env_tok) = prepare_grpc_endpoint_with(
+            "http://127.0.0.1:50051",
+            None,
+            None,
+            Some("env-secret-token".to_string()),
+            None,
+            || {
+                probed.store(true, Ordering::Relaxed);
+                Some(live_sock.clone())
+            },
+        )?;
+        assert!(
+            !probed.load(Ordering::Relaxed),
+            "DTN_HDY_TOKEN must suppress UDS auto-discovery"
+        );
+        assert!(guard_env_tok.is_some());
+        drop(guard_env_tok);
+
+        // 3. Explicit socket_path and env_socket suppress auto-discovery.
+        let probed = AtomicBool::new(false);
+        let (_ep_sock, guard_sock) = prepare_grpc_endpoint_with(
+            "http://127.0.0.1:50051",
+            None,
+            Some(&live_sock.to_string_lossy()),
+            None,
+            None,
+            || {
+                probed.store(true, Ordering::Relaxed);
+                Some(stale_sock.clone())
+            },
+        )?;
+        assert!(
+            !probed.load(Ordering::Relaxed),
+            "explicit --socket must suppress UDS auto-discovery"
+        );
+        assert!(guard_sock.is_some());
+        drop(guard_sock);
+
+        let probed = AtomicBool::new(false);
+        let (_ep_env_sock, guard_env_sock) = prepare_grpc_endpoint_with(
+            "http://127.0.0.1:50051",
+            None,
+            None,
+            None,
+            Some(live_sock.to_string_lossy().into_owned()),
+            || {
+                probed.store(true, Ordering::Relaxed);
+                Some(stale_sock.clone())
+            },
+        )?;
+        assert!(
+            !probed.load(Ordering::Relaxed),
+            "DTN_HDY_SOCKET must suppress UDS auto-discovery"
+        );
+        assert!(guard_env_sock.is_some());
+        drop(guard_env_sock);
+
+        // 4. Non-default port suppresses auto-discovery and returns raw TCP endpoint directly.
+        let probed = AtomicBool::new(false);
+        let (ep_port, guard_port) =
+            prepare_grpc_endpoint_with("http://127.0.0.1:41234", None, None, None, None, || {
+                probed.store(true, Ordering::Relaxed);
+                Some(live_sock.clone())
+            })?;
+        assert!(
+            !probed.load(Ordering::Relaxed),
+            "non-default port must suppress UDS auto-discovery"
+        );
+        assert_eq!(ep_port, "http://127.0.0.1:41234");
+        assert!(guard_port.is_none());
+
+        // 5. Non-loopback host and https:// suppress auto-discovery and return raw endpoint directly.
+        for non_target in ["http://192.168.1.50:50051", "https://127.0.0.1:50051"] {
+            let probed = AtomicBool::new(false);
+            let (ep, guard) =
+                prepare_grpc_endpoint_with(non_target, None, None, None, None, || {
+                    probed.store(true, Ordering::Relaxed);
+                    Some(live_sock.clone())
+                })?;
+            assert!(
+                !probed.load(Ordering::Relaxed),
+                "endpoint {non_target} must suppress UDS auto-discovery"
+            );
+            assert_eq!(ep, non_target);
+            assert!(guard.is_none());
+        }
+
+        // 6. No live socket discovered -> falls back cleanly to raw TCP endpoint.
+        let probed = AtomicBool::new(false);
+        let (ep_fallback, guard_fallback) =
+            prepare_grpc_endpoint_with("http://127.0.0.1:50051", None, None, None, None, || {
+                probed.store(true, Ordering::Relaxed);
+                None
+            })?;
+        assert!(
+            probed.load(Ordering::Relaxed),
+            "default loopback endpoint without token/socket must probe UDS"
+        );
+        assert_eq!(ep_fallback, "http://127.0.0.1:50051");
+        assert!(guard_fallback.is_none());
+
+        // 7. Public prepare_grpc_endpoint also skips discovery for non-default port / remote / token
+        //    (verified without mutating process environment).
+        if std::env::var_os("DTN_HDY_SOCKET").is_none()
+            && std::env::var_os("DTN_HDY_TOKEN").is_none()
+        {
+            let (pub_port, pub_port_g) =
+                prepare_grpc_endpoint("http://127.0.0.1:41234", None, None)?;
+            assert_eq!(pub_port, "http://127.0.0.1:41234");
+            assert!(pub_port_g.is_none());
+
+            let (pub_remote, pub_remote_g) =
+                prepare_grpc_endpoint("http://192.168.1.50:50051", None, None)?;
+            assert_eq!(pub_remote, "http://192.168.1.50:50051");
+            assert!(pub_remote_g.is_none());
+        }
+
+        // 8. End-to-end auto-discovery over a live GrpcSecurityGateway UDS.
+        let internal_addr: SocketAddr = "127.0.0.1:0".parse()?;
+        let mock_bpa = Arc::new(crate::mock_bpa::MockBpa::new("dtn://autodiscover/"));
+        let grpc_cfg = hardy_proto::server::Config {
+            address: internal_addr,
+            services: vec!["cla".to_string()],
+        };
+        let grpc_server = hardy_proto::server::GrpcServer::new(&grpc_cfg, mock_bpa)
+            .map_err(|e| anyhow::anyhow!("GrpcServer::new failed: {e}"))?;
+        let bound_internal = grpc_server.local_addr();
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+        let _server_handle = tokio::spawn(async move {
+            let _ = grpc_server.serve(cancel_srv).await;
+        });
+
+        let policy = Arc::new(PolicyEngine::load(None)?);
+        let auth_cfg = GrpcAuthConfig {
+            enabled: false,
+            allow_unauthenticated_non_loopback: false,
+            socket_path: Some(live_sock.clone()),
+            socket_group: None,
+            socket_mode: "0600".to_string(),
+            tokens: Vec::new(),
+        };
+        GrpcSecurityGateway::start(
+            "127.0.0.1:0".parse()?,
+            bound_internal,
+            auth_cfg,
+            Some("AUTO".to_string()),
+            policy,
+            None,
+            cancel.clone(),
+        )
+        .await?;
+
+        let candidates = vec![stale_sock, live_sock];
+        let (discovered_ep, _bridge_guard) =
+            prepare_grpc_endpoint_with("http://localhost:50051", None, None, None, None, || {
+                discover_live_grpc_socket(&candidates)
+            })?;
+        assert_ne!(discovered_ep, "http://localhost:50051");
+        let remote_bpa = hardy_proto::client::RemoteBpa::new(discovered_ep);
+        let cla = Arc::new(crate::NoopSenderCla::default());
+        let reg_res = remote_bpa
+            .register_cla(
+                "auto-uds-cla".to_string(),
+                cla,
+                None,
+                hardy_bpa::cla::ClaInit::default(),
+            )
+            .await;
+        assert!(
+            reg_res.is_ok(),
+            "auto-discovered UDS CLA registration must succeed: {:?}",
+            reg_res
+        );
+
+        cancel.cancel();
+        Ok(())
     }
 }

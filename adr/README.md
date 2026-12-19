@@ -9,3 +9,4 @@ This directory documents the core architectural and cybersecurity decisions for 
 | [0003](0003-bpsec-ed25519-and-x25519-aes256gcm.md) | BPSec HMAC-SHA256 BIB and Explicit Verification Policy Modes | Accepted (Amended) |
 | [0004](0004-contact-plan-scheduling-and-yaml-serde.md) | Contact Plan Scheduling, Coordinator Backoff, and Pure-Rust `yaml_serde` | Accepted |
 | [0005](0005-iam-grpc-security-gateway-and-pbac.md) | IAM gRPC Security Gateway, Rego PBAC, and Loopback Registration Gate | Accepted |
+| [0006](0006-default-grpc-uds-and-client-discovery.md) | Default gRPC Unix Domain Socket Resolution and Client Auto-Discovery | Accepted |

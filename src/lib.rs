@@ -35,7 +35,11 @@ pub use bpa_client::GrpcBpaClient;
 pub use bpa_client::{BpaClient, LocalBpaClient};
 pub use config::HamConfig;
 #[cfg(feature = "transport-grpc")]
-pub use iam::grpc_guard::create_remote_bpa;
+pub use iam::grpc_guard::{
+    DEFAULT_GRPC_PORT, MAX_UNIX_SOCKET_PATH_LEN, SYSTEM_GRPC_SOCKET_PATH, create_remote_bpa,
+    default_grpc_socket_candidates, default_grpc_socket_path, discover_default_grpc_socket,
+    is_default_loopback_grpc_endpoint,
+};
 pub use internal_storage::{
     FileBundleRecord, IamApiTokenRecord, IamSessionRecord, IamUserRecord, InternalStorage,
 };
