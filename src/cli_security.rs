@@ -163,7 +163,7 @@ pub fn matches_eid_pattern(pattern: &str, eid: &str) -> bool {
 pub enum VerifyResult {
     /// Bundle signature is valid
     Valid,
-    /// Bundle signature check failed or key is missing
+    /// Bundle parsing failed, signature check failed, or key is missing
     Invalid(String),
     /// Bundle has no BPSec signature block
     Unsigned,
@@ -294,17 +294,7 @@ pub fn sign_bundle(
 pub fn verify_bundle(binbundle: &[u8], keystore: &KeyStore) -> VerifyResult {
     let parsed = match hardy_bpv7::parse::parse(bytes::Bytes::copy_from_slice(binbundle)) {
         Ok(p) => p,
-        Err(e) => {
-            let err_msg = e.to_string();
-            if err_msg.contains("expecting Array")
-                || err_msg.contains("violates RFC 9171 canonical CBOR")
-                || err_msg.contains("NotCanonical")
-            {
-                return VerifyResult::Unsigned;
-            } else {
-                return VerifyResult::Invalid(err_msg);
-            }
-        }
+        Err(e) => return VerifyResult::Invalid(e.to_string()),
     };
 
     let has_bib = !parsed.bibs.is_empty()
@@ -474,5 +464,142 @@ mod tests {
             "dtn://node1/*",
             "dtn://node2/incoming"
         ));
+    }
+
+    fn build_signed_test_fixture() -> Result<(Vec<u8>, Vec<u8>, KeyStore)> {
+        let secret = "my-secret-hamradio-key";
+        let key_mat = load_key(Some(secret), None)?;
+
+        let source = "dtn://node1/service".parse::<Eid>()?;
+        let destination = "dtn://node2/service".parse::<Eid>()?;
+
+        let (_orig_bundle, binbundle) = Builder::new(source, destination)
+            .with_payload(b"hamradio data".to_vec().into())
+            .with_lifetime(Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow!("Failed to build test bundle: {e}"))?;
+
+        let (_signed_bundle, signed_bytes) = sign_bundle(&binbundle, &key_mat, None)?;
+
+        let mut keystore = KeyStore::empty();
+        keystore.add_key("dtn://node1/*", secret.as_bytes());
+
+        Ok((binbundle.into_vec(), signed_bytes, keystore))
+    }
+
+    fn assert_invalid_with_nonempty_reason(res: VerifyResult, case: &str) -> Result<String> {
+        match res {
+            VerifyResult::Invalid(reason) => {
+                if reason.is_empty() {
+                    anyhow::bail!("{case}: expected non-empty Invalid reason");
+                }
+                Ok(reason)
+            }
+            other => anyhow::bail!("{case}: expected VerifyResult::Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_verify_non_canonical_cbor_returns_invalid() -> Result<()> {
+        let (binbundle, signed_bytes, keystore) = build_signed_test_fixture()?;
+        let empty_keystore = KeyStore::empty();
+
+        // Sanity check valid canonical bundles first.
+        assert_eq!(verify_bundle(&binbundle, &keystore), VerifyResult::Unsigned);
+        assert_eq!(verify_bundle(&signed_bytes, &keystore), VerifyResult::Valid);
+
+        // 1. Definite-length outer CBOR array (0x82 instead of RFC 9171 §4.1 indefinite 0x9F..0xFF)
+        //    on an unsigned bundle must return Invalid, never Unsigned.
+        if binbundle.first() != Some(&0x9F) || binbundle.last() != Some(&0xFF) {
+            anyhow::bail!("Expected canonical BPv7 bundle framed with 0x9F..0xFF");
+        }
+        let mut non_canonical_unsigned = Vec::with_capacity(binbundle.len().saturating_sub(1));
+        non_canonical_unsigned.push(0x82);
+        non_canonical_unsigned.extend_from_slice(&binbundle[1..binbundle.len() - 1]);
+
+        for (label, ks) in [
+            ("populated keystore", &keystore),
+            ("empty keystore", &empty_keystore),
+        ] {
+            let reason = assert_invalid_with_nonempty_reason(
+                verify_bundle(&non_canonical_unsigned, ks),
+                &format!("definite-length unsigned bundle ({label})"),
+            )?;
+            assert!(
+                reason.contains("violates RFC 9171 canonical CBOR"),
+                "expected canonical CBOR error message, got: {reason}"
+            );
+        }
+
+        // 2. Definite-length outer CBOR array (0x83 for primary + BIB + payload) on a signed bundle.
+        if signed_bytes.first() != Some(&0x9F) || signed_bytes.last() != Some(&0xFF) {
+            anyhow::bail!("Expected canonical signed BPv7 bundle framed with 0x9F..0xFF");
+        }
+        let mut non_canonical_signed = Vec::with_capacity(signed_bytes.len().saturating_sub(1));
+        non_canonical_signed.push(0x83);
+        non_canonical_signed.extend_from_slice(&signed_bytes[1..signed_bytes.len() - 1]);
+
+        let reason = assert_invalid_with_nonempty_reason(
+            verify_bundle(&non_canonical_signed, &keystore),
+            "definite-length signed bundle",
+        )?;
+        assert!(
+            reason.contains("violates RFC 9171 canonical CBOR"),
+            "expected canonical CBOR error message, got: {reason}"
+        );
+
+        // 3. Unexpected CBOR tag (0xC0) wrapping the primary block inside an indefinite-length array.
+        let mut tagged_primary = Vec::with_capacity(binbundle.len() + 1);
+        tagged_primary.push(0x9F);
+        tagged_primary.push(0xC0);
+        tagged_primary.extend_from_slice(&binbundle[1..]);
+
+        let reason = assert_invalid_with_nonempty_reason(
+            verify_bundle(&tagged_primary, &keystore),
+            "tagged primary block",
+        )?;
+        assert!(
+            reason.contains("violates RFC 9171 canonical CBOR"),
+            "expected canonical CBOR error message, got: {reason}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_malformed_cbor_returns_invalid() -> Result<()> {
+        let (binbundle, signed_bytes, keystore) = build_signed_test_fixture()?;
+        let empty_keystore = KeyStore::empty();
+
+        let mut trailing_garbage = binbundle;
+        trailing_garbage.push(0x00);
+
+        let truncated_signed = &signed_bytes[..signed_bytes.len() / 2];
+
+        let malformed_cases: [(&str, &[u8]); 6] = [
+            ("empty slice", &[]),
+            ("raw non-bundle text", b"not a cbor bundle"),
+            ("possible BPv6 first byte", &[0x06, 0x00]),
+            (
+                "non-array CBOR item where primary block array is expected",
+                &[0x9F, 0x63, b'f', b'o', b'o', 0xFF],
+            ),
+            ("truncated signed bundle", truncated_signed),
+            ("trailing data after CBOR break byte", &trailing_garbage),
+        ];
+
+        for (case, bytes) in malformed_cases {
+            for (ks_label, ks) in [
+                ("populated keystore", &keystore),
+                ("empty keystore", &empty_keystore),
+            ] {
+                let _reason = assert_invalid_with_nonempty_reason(
+                    verify_bundle(bytes, ks),
+                    &format!("{case} ({ks_label})"),
+                )?;
+            }
+        }
+
+        Ok(())
     }
 }
