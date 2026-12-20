@@ -1072,6 +1072,33 @@ impl HamConfig {
         Ok(())
     }
 
+    /// Inserts JSON object entries into a `toml_edit::Table` in valid, idiomatic TOML order:
+    /// 1. Scalars and simple arrays (`Item::Value`)
+    /// 2. Sub-tables (`Item::Table`)
+    /// 3. Arrays of tables (`Item::ArrayOfTables`)
+    fn insert_json_object_ordered(
+        table: &mut toml_edit::Table,
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let mut scalars = Vec::new();
+        let mut tables = Vec::new();
+        let mut arrays_of_tables = Vec::new();
+
+        for (k, v) in map {
+            let item = Self::json_to_toml_edit_item(v)?;
+            match item {
+                toml_edit::Item::Table(_) => tables.push((k, item)),
+                toml_edit::Item::ArrayOfTables(_) => arrays_of_tables.push((k, item)),
+                _ => scalars.push((k, item)),
+            }
+        }
+
+        for (k, item) in scalars.into_iter().chain(tables).chain(arrays_of_tables) {
+            table.insert(k, item);
+        }
+        Ok(())
+    }
+
     /// Converts a `serde_json::Value` (with nulls already stripped) into a `toml_edit::Item`.
     fn json_to_toml_edit_item(val: &serde_json::Value) -> anyhow::Result<toml_edit::Item> {
         match val {
@@ -1096,9 +1123,7 @@ impl HamConfig {
             }
             serde_json::Value::Object(map) => {
                 let mut table = toml_edit::Table::new();
-                for (k, v) in map {
-                    table.insert(k, Self::json_to_toml_edit_item(v)?);
-                }
+                Self::insert_json_object_ordered(&mut table, map)?;
                 Ok(toml_edit::Item::Table(table))
             }
             other => {
@@ -1107,6 +1132,134 @@ impl HamConfig {
                 Ok(toml_edit::Item::Value(v))
             }
         }
+    }
+
+    /// Maximum configuration file size accepted by `convert_yaml_file_to_toml` (10 MiB).
+    const MAX_CONFIG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+    /// Parses and normalizes a `HamConfig` from a configuration string in the given format.
+    fn parse_and_normalize_config(
+        content: &str,
+        format: config::FileFormat,
+        label: &str,
+    ) -> anyhow::Result<Self> {
+        let builder = config::Config::builder()
+            .add_source(config::File::from_str(content, format))
+            .build()
+            .map_err(|e| anyhow::anyhow!("Failed to read {label}: {e}"))?;
+        let mut cfg = builder
+            .try_deserialize::<Self>()
+            .map_err(|e| anyhow::anyhow!("Failed to validate {label}: {e}"))?;
+        cfg.normalize();
+        Ok(cfg)
+    }
+
+    fn json_value_into_toml_string(mut val: serde_json::Value) -> anyhow::Result<String> {
+        Self::strip_json_nulls(&mut val);
+        let map = val
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Configuration root must be an object/mapping"))?;
+        let mut doc = toml_edit::DocumentMut::new();
+        Self::insert_json_object_ordered(doc.as_table_mut(), map)?;
+        Ok(doc.to_string())
+    }
+
+    /// Renders a JSON object value as a formatted TOML string, stripping `null` fields
+    /// and ordering scalars/simple arrays before tables and arrays of tables.
+    pub fn json_value_to_toml_string(val: &serde_json::Value) -> anyhow::Result<String> {
+        Self::json_value_into_toml_string(val.clone())
+    }
+
+    /// Validates a YAML configuration string against `HamConfig`, converts the user-specified
+    /// structure to TOML (stripping `null` fields without dumping defaults), and verifies that
+    /// the generated TOML parses back to an identical normalized `HamConfig`.
+    pub fn convert_yaml_str_to_toml(yaml_str: &str) -> anyhow::Result<String> {
+        if yaml_str.trim().is_empty() {
+            anyhow::bail!("Configuration input is empty");
+        }
+
+        let raw_json: serde_json::Value = yaml_serde::from_str(yaml_str)
+            .map_err(|e| anyhow::anyhow!("Failed to parse YAML: {e}"))?;
+        if raw_json.is_null() {
+            anyhow::bail!("Configuration input is empty or contains only comments");
+        }
+
+        let orig_cfg = Self::parse_and_normalize_config(
+            yaml_str,
+            config::FileFormat::Yaml,
+            "YAML configuration",
+        )?;
+
+        let toml_str = Self::json_value_into_toml_string(raw_json)?;
+
+        let roundtrip_cfg = Self::parse_and_normalize_config(
+            &toml_str,
+            config::FileFormat::Toml,
+            "generated TOML",
+        )?;
+
+        let orig_val = serde_json::to_value(&orig_cfg)?;
+        let rt_val = serde_json::to_value(&roundtrip_cfg)?;
+        if orig_val != rt_val {
+            anyhow::bail!(
+                "Converted TOML does not round-trip to an identical HamConfig (check null or type semantics)"
+            );
+        }
+
+        Ok(toml_str)
+    }
+
+    /// Reads a YAML configuration file (bounded to 10 MiB, regular files only) and converts it
+    /// to a validated TOML string.
+    pub fn convert_yaml_file_to_toml(input_path: &Path) -> anyhow::Result<String> {
+        use std::io::Read;
+
+        if input_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+        {
+            anyhow::bail!(
+                "Input file '{}' is already a TOML file",
+                input_path.display()
+            );
+        }
+
+        let file = std::fs::File::open(input_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!("Configuration file not found: {}", input_path.display())
+            } else {
+                anyhow::anyhow!("Failed to open '{}': {e}", input_path.display())
+            }
+        })?;
+
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            anyhow::bail!(
+                "Configuration path is not a regular file: {}",
+                input_path.display()
+            );
+        }
+
+        let mut buf = Vec::new();
+        file.take(Self::MAX_CONFIG_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| anyhow::anyhow!("Failed to read '{}': {e}", input_path.display()))?;
+        if buf.len() as u64 > Self::MAX_CONFIG_FILE_BYTES {
+            anyhow::bail!(
+                "Configuration file '{}' exceeds maximum supported size ({} bytes)",
+                input_path.display(),
+                Self::MAX_CONFIG_FILE_BYTES
+            );
+        }
+
+        let content = String::from_utf8(buf).map_err(|e| {
+            anyhow::anyhow!(
+                "Configuration file '{}' is not valid UTF-8: {e}",
+                input_path.display()
+            )
+        })?;
+        Self::convert_yaml_str_to_toml(&content)
     }
 
     fn json_to_toml_edit_value(
@@ -2116,5 +2269,129 @@ mode = "proxy"
         assert!(explicit_proxy.auth.mode_explicit);
         assert!(!explicit_proxy.auth.apply_remote_webui_default());
         assert_eq!(explicit_proxy.auth.mode, AuthMode::Proxy);
+    }
+
+    #[test]
+    fn test_json_value_to_toml_string_orders_scalars_before_tables_and_strips_nulls() {
+        let input = serde_json::json!({
+            "storage": {
+                "in_memory": false,
+                "sqlite_path": null
+            },
+            "callsign": "F4JXQ",
+            "clas": [
+                {
+                    "name": "tcp1",
+                    "type": "tcpclv4",
+                    "optional_null": null
+                }
+            ],
+            "node_id": "dtn://f4jxq/",
+            "empty_null": null
+        });
+
+        let toml_out = HamConfig::json_value_to_toml_string(&input).unwrap();
+        let parsed: toml::Value = toml::from_str(&toml_out).expect("valid TOML output");
+        assert_eq!(parsed["callsign"].as_str(), Some("F4JXQ"));
+        assert_eq!(parsed["node_id"].as_str(), Some("dtn://f4jxq/"));
+        assert!(parsed.get("empty_null").is_none());
+        assert!(parsed["storage"].get("sqlite_path").is_none());
+        assert!(parsed["clas"][0].get("optional_null").is_none());
+
+        // Scalars must appear before [storage] table
+        let callsign_pos = toml_out.find("callsign =").unwrap();
+        let storage_pos = toml_out.find("[storage]").unwrap();
+        let clas_pos = toml_out.find("[[clas]]").unwrap();
+        assert!(callsign_pos < storage_pos);
+        assert!(storage_pos < clas_pos);
+    }
+
+    #[test]
+    fn test_convert_yaml_str_to_toml_preserves_user_keys_and_roundtrips() {
+        let yaml = r#"
+callsign: "F4JXQ"
+node-id: "dtn://f4jxq/"
+storage:
+  data-dir: "/tmp/dtnpm-test"
+  in-memory: false
+  sqlite-path: null
+clas:
+  - name: "tcp-hamnet"
+    type: "tcpclv4"
+    address: "0.0.0.0:4556"
+    peers:
+      - "192.168.1.50:4556"
+routes:
+  - pattern: "dtn://va3nb/*"
+    cla: "tcp-hamnet"
+    next-hop: null
+"#;
+        let toml_out = HamConfig::convert_yaml_str_to_toml(yaml).unwrap();
+        assert!(toml_out.contains("callsign = \"F4JXQ\""));
+        assert!(!toml_out.contains("sqlite-path"));
+        assert!(!toml_out.contains("next-hop"));
+        // Default fields not specified in YAML must not be dumped
+        assert!(!toml_out.contains("admin-endpoints"));
+
+        let parsed: HamConfig = config::Config::builder()
+            .add_source(config::File::from_str(&toml_out, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(parsed.callsign.as_deref(), Some("F4JXQ"));
+        assert_eq!(parsed.clas.len(), 1);
+        assert_eq!(parsed.routes.len(), 1);
+    }
+
+    #[test]
+    fn test_convert_yaml_str_to_toml_rejects_invalid_schema_and_empty_input() {
+        assert!(HamConfig::convert_yaml_str_to_toml("").is_err());
+        assert!(HamConfig::convert_yaml_str_to_toml("   \n  ").is_err());
+        // Invalid type for storage.in-memory
+        let bad_yaml = "storage:\n  in-memory: \"not-a-bool\"\n";
+        assert!(HamConfig::convert_yaml_str_to_toml(bad_yaml).is_err());
+    }
+
+    #[test]
+    fn test_convert_yaml_file_to_toml_rejects_toml_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("station.toml");
+        std::fs::write(&toml_path, "callsign = \"F4TEST\"\n").unwrap();
+        let err = HamConfig::convert_yaml_file_to_toml(&toml_path).unwrap_err();
+        assert!(err.to_string().contains("already a TOML file"));
+    }
+
+    #[test]
+    fn test_convert_yaml_file_to_toml_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing file
+        let missing = dir.path().join("missing.yaml");
+        let err_missing = HamConfig::convert_yaml_file_to_toml(&missing).unwrap_err();
+        assert!(err_missing.to_string().contains("not found"));
+
+        // Directory path
+        let err_dir = HamConfig::convert_yaml_file_to_toml(dir.path()).unwrap_err();
+        assert!(err_dir.to_string().contains("not a regular file"));
+
+        // Comment-only YAML
+        let comment_only = dir.path().join("comments.yaml");
+        std::fs::write(&comment_only, "# just a comment\n# another comment\n").unwrap();
+        let err_comments = HamConfig::convert_yaml_file_to_toml(&comment_only).unwrap_err();
+        assert!(err_comments.to_string().contains("only comments"));
+
+        // Oversized file (> 10 MiB)
+        let oversized = dir.path().join("huge.yaml");
+        {
+            let f = std::fs::File::create(&oversized).unwrap();
+            f.set_len(10 * 1024 * 1024 + 1024).unwrap();
+        }
+        let err_size = HamConfig::convert_yaml_file_to_toml(&oversized).unwrap_err();
+        assert!(
+            err_size
+                .to_string()
+                .contains("exceeds maximum supported size")
+        );
     }
 }
