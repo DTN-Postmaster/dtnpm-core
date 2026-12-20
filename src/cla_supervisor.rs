@@ -228,6 +228,12 @@ pub struct ClaTelemetryItem {
     pub sampled_at_ms: u64,
     pub state: ClaOperationalState,
     pub active_peer: Option<String>,
+    #[serde(default)]
+    pub error_detail: Option<String>,
+    #[serde(default)]
+    pub window: CoordinatorWindowStatus,
+    #[serde(default)]
+    pub peers: Vec<crate::cla_manager::ManagedPeerEntry>,
     pub ptt: PttTelemetryDto,
     pub cat: CatTelemetrySnapshot,
     pub tnc: TncTelemetryDto,
@@ -247,6 +253,8 @@ pub struct ClaSummaryItem {
     pub active_peer: Option<String>,
     pub error_detail: Option<String>,
     pub window: CoordinatorWindowStatus,
+    #[serde(default)]
+    pub peers: Vec<crate::cla_manager::ManagedPeerEntry>,
     pub modem_process: ModemProcessStatus,
     #[serde(default)]
     pub cat_process: ModemProcessStatus,

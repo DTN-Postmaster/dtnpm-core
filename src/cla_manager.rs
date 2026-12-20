@@ -85,6 +85,40 @@ pub struct ManagedPeerEntry {
     pub paused_by_user: bool,
     pub status: PeerConnectionStatus,
     pub last_attempt_at: Option<String>,
+    #[serde(default)]
+    pub retry_attempt: u32,
+    #[serde(default)]
+    pub next_retry_in_sec: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub connected_since_ms: Option<u64>,
+}
+
+impl ManagedPeerEntry {
+    #[must_use]
+    pub fn new(id: String, enabled: bool) -> Self {
+        Self {
+            id,
+            enabled,
+            paused_by_user: false,
+            status: PeerConnectionStatus::Disconnected,
+            last_attempt_at: None,
+            retry_attempt: 0,
+            next_retry_in_sec: None,
+            last_error: None,
+            connected_since_ms: None,
+        }
+    }
+
+    /// Resets runtime connection, retry, and error state to `Disconnected`.
+    pub fn reset_runtime_state(&mut self) {
+        self.status = PeerConnectionStatus::Disconnected;
+        self.retry_attempt = 0;
+        self.next_retry_in_sec = None;
+        self.last_error = None;
+        self.connected_since_ms = None;
+    }
 }
 
 /// Runtime entry for a single configured CLA managed by [`ClaManager`].
@@ -97,6 +131,10 @@ pub struct ManagedClaEntry {
     pub coordinator_cmd: Option<mpsc::Sender<CoordinatorCommand>>,
     pub coordinator_cmds: Vec<mpsc::Sender<CoordinatorCommand>>,
     pub coordinator_status: Option<watch::Receiver<CoordinatorWindowStatus>>,
+    pub manual_window_deadline: Option<Instant>,
+    pub manual_window_until_drained: bool,
+    pub manual_window_peer: Option<String>,
+    pub manual_window_gen: u64,
     pub modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
     pub cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
@@ -127,16 +165,7 @@ impl ManagedClaEntry {
 
         let mut peers = HashMap::new();
         for (id, enabled) in configured_peers_from_cla_type(&config.cla_type) {
-            peers.insert(
-                id.clone(),
-                ManagedPeerEntry {
-                    id,
-                    enabled,
-                    paused_by_user: false,
-                    status: PeerConnectionStatus::Disconnected,
-                    last_attempt_at: None,
-                },
-            );
+            peers.insert(id.clone(), ManagedPeerEntry::new(id, enabled));
         }
 
         Self {
@@ -148,6 +177,10 @@ impl ManagedClaEntry {
             coordinator_cmd: None,
             coordinator_cmds: Vec::new(),
             coordinator_status: None,
+            manual_window_deadline: None,
+            manual_window_until_drained: false,
+            manual_window_peer: None,
+            manual_window_gen: 0,
             modem_supervisor: None,
             cat_supervisor: None,
             cat_rx: None,
@@ -228,6 +261,10 @@ struct EntrySnapshotInput {
     error_detail: Option<String>,
     runtime_handle: Option<Arc<dyn ClaRuntimeHandle>>,
     coordinator_status: Option<watch::Receiver<CoordinatorWindowStatus>>,
+    manual_window_deadline: Option<Instant>,
+    manual_window_until_drained: bool,
+    manual_window_peer: Option<String>,
+    peers: Vec<ManagedPeerEntry>,
     modem_supervisor: Option<Arc<ModemProcessSupervisor>>,
     cat_supervisor: Option<Arc<ModemProcessSupervisor>>,
     cat_rx: Option<watch::Receiver<CatTelemetrySnapshot>>,
@@ -509,6 +546,8 @@ impl ClaManager {
 
     /// Snapshot of entry handles extracted under a short read lock so `.await` calls never hold `managed_clas`.
     fn snapshot_entry_handles(&self, entry: &ManagedClaEntry) -> EntrySnapshotInput {
+        let mut peers: Vec<ManagedPeerEntry> = entry.peers.values().cloned().collect();
+        peers.sort_by(|a, b| a.id.cmp(&b.id));
         EntrySnapshotInput {
             config: entry.config.clone(),
             state: entry.state,
@@ -516,6 +555,10 @@ impl ClaManager {
             error_detail: entry.error_detail.clone(),
             runtime_handle: entry.runtime_handle.clone(),
             coordinator_status: entry.coordinator_status.clone(),
+            manual_window_deadline: entry.manual_window_deadline,
+            manual_window_until_drained: entry.manual_window_until_drained,
+            manual_window_peer: entry.manual_window_peer.clone(),
+            peers,
             modem_supervisor: entry.modem_supervisor.clone(),
             cat_supervisor: entry.cat_supervisor.clone(),
             cat_rx: entry.cat_rx.clone(),
@@ -559,6 +602,28 @@ impl ClaManager {
             .coordinator_status
             .as_ref()
             .map(|rx| rx.borrow().clone())
+            .or_else(|| {
+                snap.manual_window_deadline.and_then(|deadline| {
+                    let now = Instant::now();
+                    if !snap.manual_window_until_drained && now >= deadline {
+                        return None;
+                    }
+                    let remaining = deadline.saturating_duration_since(now).as_secs();
+                    Some(CoordinatorWindowStatus {
+                        mode: "opportunistic".to_string(),
+                        suspended: false,
+                        draining: false,
+                        active_peer: snap.manual_window_peer.clone(),
+                        remaining_sec: if snap.manual_window_until_drained {
+                            None
+                        } else {
+                            Some(remaining)
+                        },
+                        grace_remaining_sec: None,
+                        next_window_utc: None,
+                    })
+                })
+            })
             .unwrap_or_else(|| CoordinatorWindowStatus {
                 mode: if snap.config.schedule.is_some() {
                     "scheduled".to_string()
@@ -607,6 +672,7 @@ impl ClaManager {
             active_peer: snap.active_peer,
             error_detail: snap.error_detail,
             window,
+            peers: snap.peers,
             modem_process,
             cat_process,
             ptt,
@@ -620,6 +686,7 @@ impl ClaManager {
 
     /// Returns the priority-sorted Multi-CLA overview list.
     pub async fn list_clas_overview(&self) -> ClaOverviewListResponse {
+        self.reconcile_all_tcp_statuses().await;
         let snapshots: Vec<EntrySnapshotInput> = {
             let guard = self.managed_clas.read().await;
             guard
@@ -653,6 +720,7 @@ impl ClaManager {
 
     /// Returns detailed status, capabilities, and console backlog for a single CLA.
     pub async fn get_cla_detail(&self, name: &str) -> Option<ClaDetailResponse> {
+        self.reconcile_all_tcp_statuses().await;
         let inherited_callsign = self.root_callsign.read().await.clone();
         let snap = {
             let guard = self.managed_clas.read().await;
@@ -702,6 +770,7 @@ impl ClaManager {
 
     /// Collects 1 Hz telemetry snapshots for all managed CLAs (for SSE `cla_telemetry`).
     pub async fn collect_telemetry_tick(&self) -> Vec<ClaTelemetryItem> {
+        self.reconcile_all_tcp_statuses().await;
         let snapshots: Vec<EntrySnapshotInput> = {
             let guard = self.managed_clas.read().await;
             guard
@@ -718,6 +787,9 @@ impl ClaManager {
                 sampled_at_ms: now_ms,
                 state: summary.state,
                 active_peer: summary.active_peer,
+                error_detail: summary.error_detail,
+                window: summary.window,
+                peers: summary.peers,
                 ptt: summary.ptt,
                 cat: summary.cat,
                 tnc: summary.tnc,
@@ -823,12 +895,16 @@ impl ClaManager {
             }
             entry.state = ClaOperationalState::PausedByUser;
             entry.active_peer = None;
+            entry.manual_window_deadline = None;
+            entry.manual_window_until_drained = false;
+            entry.manual_window_peer = None;
+            entry.manual_window_gen = entry.manual_window_gen.wrapping_add(1);
             let mut keys = Vec::with_capacity(entry.peers.len());
             for (k, p) in entry.peers.iter_mut() {
                 if p.enabled {
                     p.paused_by_user = true;
                 }
-                p.status = PeerConnectionStatus::Disconnected;
+                p.reset_runtime_state();
                 keys.push(k.clone());
             }
             (
@@ -1031,9 +1107,13 @@ impl ClaManager {
             entry.config.enabled = false;
             entry.state = ClaOperationalState::Disabled;
             entry.active_peer = None;
+            entry.manual_window_deadline = None;
+            entry.manual_window_until_drained = false;
+            entry.manual_window_peer = None;
+            entry.manual_window_gen = entry.manual_window_gen.wrapping_add(1);
             let mut keys = Vec::with_capacity(entry.peers.len());
             for (k, p) in entry.peers.iter_mut() {
-                p.status = PeerConnectionStatus::Disconnected;
+                p.reset_runtime_state();
                 keys.push(k.clone());
             }
             (
@@ -1149,7 +1229,7 @@ impl ClaManager {
         if let Some(entry) = guard.get_mut(cla_name) {
             if let Some(p) = entry.peers.get_mut(&canonical_key) {
                 p.enabled = false;
-                p.status = PeerConnectionStatus::Disconnected;
+                p.reset_runtime_state();
             }
             match &mut entry.config.cla_type {
                 crate::config::cla::ClaType::MercuryArq(m) => {
@@ -1223,7 +1303,7 @@ impl ClaManager {
                 .ok_or_else(|| format!("Peer '{peer_id}' not found on CLA '{cla_name}'"))?;
             if let Some(peer) = entry.peers.get_mut(&key) {
                 peer.paused_by_user = true;
-                peer.status = PeerConnectionStatus::Disconnected;
+                peer.reset_runtime_state();
             }
             key
         };
@@ -1968,15 +2048,182 @@ impl ClaManager {
         }
     }
 
+    /// Sets opportunistic manual window tracking for a managed CLA and returns its generation ID.
+    pub async fn set_opportunistic_window(
+        &self,
+        cla_name: &str,
+        peer: Option<String>,
+        duration: Option<Duration>,
+        until_drained: bool,
+    ) -> u64 {
+        let mut guard = self.managed_clas.write().await;
+        if let Some(entry) = guard.get_mut(cla_name) {
+            entry.manual_window_gen = entry.manual_window_gen.wrapping_add(1);
+            entry.manual_window_deadline = duration.map(|d| Instant::now() + d);
+            entry.manual_window_until_drained = until_drained;
+            entry.manual_window_peer = peer;
+            return entry.manual_window_gen;
+        }
+        0
+    }
+
+    /// Clears opportunistic manual window tracking only if `expected_gen` matches the active generation.
+    pub async fn clear_opportunistic_window(&self, cla_name: &str, expected_gen: u64) {
+        let mut guard = self.managed_clas.write().await;
+        if let Some(entry) = guard.get_mut(cla_name)
+            && entry.manual_window_gen == expected_gen
+        {
+            entry.manual_window_deadline = None;
+            entry.manual_window_until_drained = false;
+            entry.manual_window_peer = None;
+        }
+    }
+
+    fn sync_entry_peer_status(
+        entry: &mut ManagedClaEntry,
+        key: &str,
+        status: PeerConnectionStatus,
+        now: &str,
+    ) -> Option<String> {
+        if let Some(canonical_key) = Self::find_peer_key(entry, key)
+            && let Some(peer) = entry.peers.get_mut(&canonical_key)
+        {
+            peer.status = status;
+            peer.last_attempt_at = Some(now.to_string());
+            match status {
+                PeerConnectionStatus::Connected => {
+                    peer.retry_attempt = 0;
+                    peer.next_retry_in_sec = None;
+                    peer.last_error = None;
+                    if peer.connected_since_ms.is_none() {
+                        peer.connected_since_ms = Some(now_epoch_ms());
+                    }
+                }
+                PeerConnectionStatus::Connecting | PeerConnectionStatus::Disconnected => {
+                    peer.connected_since_ms = None;
+                }
+            }
+            return Some(canonical_key);
+        }
+        None
+    }
+
+    /// Updates per-peer runtime dial/backoff/error state on a managed CLA and syncs `self.statuses`.
+    /// If `peer_id` is an ad-hoc peer not present in `config.peers`, it is tracked in `entry.peers`
+    /// with a bounded retention cap (max 12 disconnected ad-hoc peers per CLA).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_peer_runtime_state(
+        &self,
+        cla_name: &str,
+        peer_id: &str,
+        status: PeerConnectionStatus,
+        retry_attempt: Option<u32>,
+        next_retry_in_sec: Option<Option<u64>>,
+        last_error: Option<Option<String>>,
+    ) {
+        const MAX_DISCONNECTED_ADHOC_PEERS: usize = 12;
+        let now = now_iso();
+        let (canonical_key, evicted_keys) = {
+            let mut guard = self.managed_clas.write().await;
+            if let Some(entry) = guard.get_mut(cla_name) {
+                let key =
+                    Self::find_peer_key(entry, peer_id).unwrap_or_else(|| peer_id.to_string());
+                let peer = entry
+                    .peers
+                    .entry(key.clone())
+                    .or_insert_with(|| ManagedPeerEntry::new(key.clone(), true));
+                peer.status = status;
+                peer.last_attempt_at = Some(now.clone());
+                if let Some(attempt) = retry_attempt {
+                    peer.retry_attempt = attempt;
+                }
+                if let Some(next_sec) = next_retry_in_sec {
+                    peer.next_retry_in_sec = next_sec;
+                }
+                if let Some(err) = last_error {
+                    peer.last_error = err;
+                }
+                match status {
+                    PeerConnectionStatus::Connected => {
+                        peer.retry_attempt = 0;
+                        peer.next_retry_in_sec = None;
+                        peer.last_error = None;
+                        if peer.connected_since_ms.is_none() {
+                            peer.connected_since_ms = Some(now_epoch_ms());
+                        }
+                    }
+                    PeerConnectionStatus::Connecting | PeerConnectionStatus::Disconnected => {
+                        peer.connected_since_ms = None;
+                    }
+                }
+
+                // Bound disconnected ad-hoc peers so repeated ad-hoc dials cannot grow memory unboundedly
+                let configured_lower: HashSet<String> =
+                    configured_peers_from_cla_type(&entry.config.cla_type)
+                        .into_iter()
+                        .map(|(id, _)| id.to_ascii_lowercase())
+                        .collect();
+                let mut disconnected_adhoc: Vec<(String, String)> = entry
+                    .peers
+                    .iter()
+                    .filter(|(k, p)| {
+                        !configured_lower.contains(&k.to_ascii_lowercase())
+                            && p.status == PeerConnectionStatus::Disconnected
+                            && !k.eq_ignore_ascii_case(&key)
+                    })
+                    .map(|(k, p)| (p.last_attempt_at.clone().unwrap_or_default(), k.clone()))
+                    .collect();
+                let mut evicted = Vec::new();
+                if disconnected_adhoc.len() > MAX_DISCONNECTED_ADHOC_PEERS {
+                    disconnected_adhoc.sort();
+                    let to_remove = disconnected_adhoc.len() - MAX_DISCONNECTED_ADHOC_PEERS;
+                    for (_, evict_key) in disconnected_adhoc.into_iter().take(to_remove) {
+                        entry.peers.remove(&evict_key);
+                        evicted.push(evict_key);
+                    }
+                }
+                (key, evicted)
+            } else {
+                (peer_id.to_string(), Vec::new())
+            }
+        };
+        let mut st = self.statuses.write().await;
+        for evict_key in evicted_keys {
+            st.remove(&evict_key);
+        }
+        st.insert(
+            canonical_key.clone(),
+            PeerStatusInfo {
+                address: canonical_key,
+                status,
+                last_attempt_at: Some(now),
+            },
+        );
+    }
+
     /// Updates the connection status for a peer identified by key string.
+    /// Acquires `managed_clas` before `statuses` to match `update_peer_runtime_state` lock ordering.
     async fn set_status_by_key(&self, key: &str, status: PeerConnectionStatus) {
+        let now = now_iso();
+        let canonical_key = {
+            let mut guard = self.managed_clas.write().await;
+            let mut matched = None;
+            for entry in guard.values_mut() {
+                if let Some(canon) = Self::sync_entry_peer_status(entry, key, status, &now)
+                    && matched.is_none()
+                {
+                    matched = Some(canon);
+                }
+            }
+            matched.unwrap_or_else(|| key.to_string())
+        };
         let mut st = self.statuses.write().await;
         st.insert(
-            key.to_string(),
+            canonical_key.clone(),
             PeerStatusInfo {
-                address: key.to_string(),
+                address: canonical_key,
                 status,
-                last_attempt_at: Some(now_iso()),
+                last_attempt_at: Some(now),
             },
         );
     }
@@ -2035,13 +2282,17 @@ impl ClaManager {
             .unwrap_or(false)
     }
 
-    /// Returns a list of all tracked peer statuses, reconciling TCPCLv4 peers
-    /// against their live session state so dropped peers never appear `Connected`.
-    pub async fn list_peer_statuses(&self) -> Vec<PeerStatusInfo> {
+    async fn reconcile_all_tcp_statuses(&self) {
         let tcp_snapshot: Vec<RegisteredTcpPeer> = self.tcp_peers.read().await.clone();
         for (cla, addr) in tcp_snapshot {
             let _ = self.reconcile_tcp_status(&cla, &addr).await;
         }
+    }
+
+    /// Returns a list of all tracked peer statuses, reconciling TCPCLv4 peers
+    /// against their live session state so dropped peers never appear `Connected`.
+    pub async fn list_peer_statuses(&self) -> Vec<PeerStatusInfo> {
+        self.reconcile_all_tcp_statuses().await;
         let st = self.statuses.read().await;
         st.values().cloned().collect()
     }
@@ -2049,12 +2300,13 @@ impl ClaManager {
     /// Initiates a serialized TCPCLv4 connection to `addr` on `cla`, skipping
     /// the dial if a live session already exists.
     ///
-    /// Returns `Ok(true)` if a new session was established, or `Ok(false)` if
-    /// a live session was already present.
-    pub async fn connect_tcp_peer(
+    /// When `update_status` is `false`, `ClaManager` peer status updates are omitted
+    /// so an outer retry loop (`retry_until_deadline`) owns `Connecting`/`Disconnected` transitions.
+    pub async fn connect_tcp_peer_with_status(
         &self,
         cla: &Arc<hardy_tcpclv4::Tcpclv4>,
         addr: SocketAddr,
+        update_status: bool,
     ) -> anyhow::Result<bool> {
         if self.is_peer_silenced_by_addr(&addr.to_string()).await {
             anyhow::bail!("TCPCL peer {} is disabled or paused", addr);
@@ -2068,29 +2320,50 @@ impl ClaManager {
                 "TCPCL peer {} already has an active session; skipping duplicate dial",
                 addr
             );
-            self.set_peer_status(addr, PeerConnectionStatus::Connected)
-                .await;
+            if update_status {
+                self.set_peer_status(addr, PeerConnectionStatus::Connected)
+                    .await;
+            }
             return Ok(false);
         }
 
         info!("Connection attempt initiated for TCPCL peer {}", addr);
-        self.set_peer_status(addr, PeerConnectionStatus::Connecting)
-            .await;
+        if update_status {
+            self.set_peer_status(addr, PeerConnectionStatus::Connecting)
+                .await;
+        }
 
         match cla.connect(&addr).await {
             Ok(()) => {
                 info!("TCPCL connection to {} established successfully", addr);
-                self.set_peer_status(addr, PeerConnectionStatus::Connected)
-                    .await;
+                if update_status {
+                    self.set_peer_status(addr, PeerConnectionStatus::Connected)
+                        .await;
+                }
                 Ok(true)
             }
             Err(e) => {
                 warn!("TCPCL connection to {} failed: {}", addr, e);
-                self.set_peer_status(addr, PeerConnectionStatus::Disconnected)
-                    .await;
+                if update_status {
+                    self.set_peer_status(addr, PeerConnectionStatus::Disconnected)
+                        .await;
+                }
                 anyhow::bail!("TCPCL connection to {} failed: {e}", addr);
             }
         }
+    }
+
+    /// Initiates a serialized TCPCLv4 connection to `addr` on `cla`, skipping
+    /// the dial if a live session already exists.
+    ///
+    /// Returns `Ok(true)` if a new session was established, or `Ok(false)` if
+    /// a live session was already present.
+    pub async fn connect_tcp_peer(
+        &self,
+        cla: &Arc<hardy_tcpclv4::Tcpclv4>,
+        addr: SocketAddr,
+    ) -> anyhow::Result<bool> {
+        self.connect_tcp_peer_with_status(cla, addr, true).await
     }
 
     /// Initiates an active connection attempt to a specified peer address or callsign.
@@ -2161,6 +2434,31 @@ impl ClaManager {
                     anyhow::bail!("Connection to {} failed: {e}", peer.callsign);
                 }
             }
+        }
+
+        let matched_managed = {
+            let guard = self.managed_clas.read().await;
+            guard.iter().find_map(|(cla_name, entry)| {
+                if let Some(canon) = Self::find_peer_key(entry, target_str) {
+                    return Some((cla_name.clone(), canon));
+                }
+                configured_peers_from_cla_type(&entry.config.cla_type)
+                    .into_iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(target_str))
+                    .map(|(id, _)| (cla_name.clone(), id))
+            })
+        };
+
+        if let Some((cla_name, canonical_peer)) = matched_managed {
+            self.open_window(
+                &cla_name,
+                Some(canonical_peer),
+                Duration::from_secs(600),
+                false,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+            return Ok(());
         }
 
         anyhow::bail!("No configured CLA adapter found for peer '{}'", target_str)
@@ -2251,7 +2549,59 @@ fn configured_peers_from_cla_type(cla_type: &crate::config::cla::ClaType) -> Vec
                     .collect()
             })
             .unwrap_or_default(),
-        crate::config::cla::ClaType::Other { .. } => Vec::new(),
+        crate::config::cla::ClaType::Other { cla_type, config } => {
+            let norm = cla_type.trim().to_ascii_lowercase();
+            if norm == "file-cla" || norm == "file" {
+                let Some(map) = config.get("peers").and_then(|v| v.as_object()) else {
+                    return Vec::new();
+                };
+                let mut out: Vec<(String, bool)> = map
+                    .keys()
+                    .map(|k| k.trim())
+                    .filter(|k| !k.is_empty())
+                    .map(|k| (k.to_string(), true))
+                    .collect();
+                out.sort_by(|a, b| a.0.cmp(&b.0));
+                return out;
+            }
+            if norm != "ltp" && norm != "hqfbp" {
+                return Vec::new();
+            }
+            let Some(peers) = config.get("peers").and_then(|v| v.as_array()) else {
+                return Vec::new();
+            };
+            peers
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let str_field = |k: &str| {
+                        obj.get(k)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    };
+                    let id = str_field("address")
+                        .or_else(|| str_field("callsign"))
+                        .or_else(|| str_field("node-id"))
+                        .or_else(|| str_field("node_id"))
+                        .or_else(|| {
+                            obj.get("engine-id")
+                                .or_else(|| obj.get("engine_id"))
+                                .and_then(|v| {
+                                    v.as_u64().map(|n| n.to_string()).or_else(|| {
+                                        v.as_str()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                })
+                        })?;
+                    let enabled = obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                    Some((id, enabled))
+                })
+                .collect()
+        }
     }
 }
 
@@ -2316,13 +2666,7 @@ fn sync_peers_for_live_edit(
         } else {
             synced.insert(
                 peer_id.clone(),
-                ManagedPeerEntry {
-                    id: peer_id,
-                    enabled: new_cfg_enabled,
-                    paused_by_user: false,
-                    status: PeerConnectionStatus::Disconnected,
-                    last_attempt_at: None,
-                },
+                ManagedPeerEntry::new(peer_id, new_cfg_enabled),
             );
         }
     }
@@ -3672,6 +4016,295 @@ enabled = false
             observer.snapshot().is_empty(),
             "observer must not be notified when persistence fails"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_peer_runtime_state_sync_and_telemetry_tick()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::config::cla::{ClaType, MercuryArqHamConfig, MercuryPeerHamConfig};
+
+        let mgr = ClaManager::new();
+        let cfg = ClaConfig {
+            name: "merc-sync".to_string(),
+            enabled: true,
+            advertise: true,
+            aliases: vec![],
+            cla_type: ClaType::MercuryArq(MercuryArqHamConfig {
+                peers: vec![MercuryPeerHamConfig {
+                    callsign: "STATB".to_string(),
+                    node_id: None,
+                    enabled: true,
+                    schedule: None,
+                    max_retries: None,
+                }],
+                ..Default::default()
+            }),
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            modem_process: None,
+            cat_control: None,
+        };
+        mgr.register_managed_cla(ManagedClaEntry::from_config(cfg))
+            .await;
+
+        mgr.set_opportunistic_window(
+            "merc-sync",
+            Some("STATB".to_string()),
+            Some(Duration::from_secs(120)),
+            false,
+        )
+        .await;
+        mgr.update_peer_runtime_state(
+            "merc-sync",
+            "STATB",
+            PeerConnectionStatus::Connecting,
+            Some(2),
+            Some(Some(4)),
+            Some(Some("no carrier".to_string())),
+        )
+        .await;
+
+        let tick = mgr.collect_telemetry_tick().await;
+        assert_eq!(tick.len(), 1);
+        assert_eq!(tick[0].window.mode, "opportunistic");
+        assert_eq!(tick[0].window.active_peer.as_deref(), Some("STATB"));
+        assert!(tick[0].window.remaining_sec.is_some());
+        assert_eq!(tick[0].peers.len(), 1);
+        assert_eq!(tick[0].peers[0].status, PeerConnectionStatus::Connecting);
+        assert_eq!(tick[0].peers[0].retry_attempt, 2);
+        assert_eq!(tick[0].peers[0].next_retry_in_sec, Some(4));
+        assert_eq!(tick[0].peers[0].last_error.as_deref(), Some("no carrier"));
+
+        // Status list stays synchronized
+        let statuses = mgr.list_peer_statuses().await;
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.address == "STATB" && s.status == PeerConnectionStatus::Connecting)
+        );
+
+        // Case-insensitive update uses canonical configured key in self.statuses
+        mgr.update_peer_runtime_state(
+            "merc-sync",
+            "statb",
+            PeerConnectionStatus::Connecting,
+            Some(1),
+            Some(Some(2)),
+            None,
+        )
+        .await;
+        let statuses_after_lower = mgr.list_peer_statuses().await;
+        assert_eq!(
+            statuses_after_lower
+                .iter()
+                .filter(|s| s.address.eq_ignore_ascii_case("STATB"))
+                .count(),
+            1
+        );
+        assert!(
+            statuses_after_lower
+                .iter()
+                .any(|s| s.address == "STATB" && s.status == PeerConnectionStatus::Connecting)
+        );
+
+        // Connected resets retry metadata & sets connected_since_ms
+        mgr.update_peer_runtime_state(
+            "merc-sync",
+            "STATB",
+            PeerConnectionStatus::Connected,
+            Some(0),
+            Some(None),
+            Some(None),
+        )
+        .await;
+        let peers = mgr.list_cla_peers("merc-sync").await?;
+        assert_eq!(peers[0].status, PeerConnectionStatus::Connected);
+        assert_eq!(peers[0].retry_attempt, 0);
+        assert_eq!(peers[0].next_retry_in_sec, None);
+        assert_eq!(peers[0].last_error, None);
+        assert!(peers[0].connected_since_ms.is_some());
+
+        // Window generation guard: stale generation does not clear a newer window
+        let g1 = mgr
+            .set_opportunistic_window(
+                "merc-sync",
+                Some("STATB".to_string()),
+                Some(Duration::from_secs(60)),
+                false,
+            )
+            .await;
+        let g2 = mgr
+            .set_opportunistic_window(
+                "merc-sync",
+                Some("STATC".to_string()),
+                Some(Duration::from_secs(60)),
+                false,
+            )
+            .await;
+        mgr.clear_opportunistic_window("merc-sync", g1).await;
+        let tick_gen = mgr.collect_telemetry_tick().await;
+        assert_eq!(tick_gen[0].window.mode, "opportunistic");
+        assert_eq!(tick_gen[0].window.active_peer.as_deref(), Some("STATC"));
+        mgr.clear_opportunistic_window("merc-sync", g2).await;
+
+        // Expired manual_window_deadline falls back to mode "manual"
+        mgr.set_opportunistic_window(
+            "merc-sync",
+            Some("STATB".to_string()),
+            Some(Duration::from_nanos(1)),
+            false,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let tick_expired = mgr.collect_telemetry_tick().await;
+        assert_eq!(tick_expired[0].window.mode, "manual");
+        assert_eq!(tick_expired[0].window.remaining_sec, None);
+
+        // Disconnected ad-hoc peers are bounded to 12 entries
+        for i in 0..16 {
+            mgr.update_peer_runtime_state(
+                "merc-sync",
+                &format!("ADHOC{i}"),
+                PeerConnectionStatus::Disconnected,
+                None,
+                None,
+                None,
+            )
+            .await;
+        }
+        let bounded_peers = mgr.list_cla_peers("merc-sync").await?;
+        let adhoc_count = bounded_peers
+            .iter()
+            .filter(|p| p.id.starts_with("ADHOC"))
+            .count();
+        assert!(
+            adhoc_count <= 13,
+            "expected bounded ad-hoc peers, got {adhoc_count}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_ltp_peer_extraction_and_connect_peer_routes_to_open_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cla_supervisor::{ClaRuntimeHandle, TncTelemetryDto};
+        use crate::config::cla::ClaType;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RecordingLtpHandle {
+            opened: Arc<AtomicBool>,
+        }
+
+        #[hardy_async::async_trait]
+        impl ClaRuntimeHandle for RecordingLtpHandle {
+            async fn open_window(
+                &self,
+                peer: Option<String>,
+                _duration: Duration,
+                _until_drained: bool,
+            ) -> Result<(), String> {
+                assert_eq!(peer.as_deref(), Some("dtn://esp32c5/"));
+                self.opened.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            async fn snapshot_tnc(&self) -> TncTelemetryDto {
+                TncTelemetryDto::default()
+            }
+
+            async fn shutdown_and_unregister(&self) {}
+        }
+
+        let mgr = ClaManager::new();
+        let opened = Arc::new(AtomicBool::new(false));
+        let cfg = ClaConfig {
+            name: "ltp-esp".to_string(),
+            enabled: true,
+            advertise: true,
+            aliases: vec![],
+            cla_type: ClaType::Other {
+                cla_type: "ltp".to_string(),
+                config: serde_json::json!({
+                    "engine-id": 1,
+                    "peers": [
+                        { "engine-id": 2, "node-id": "dtn://esp32c5/" }
+                    ]
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            modem_process: None,
+            cat_control: None,
+        };
+        let mut entry = ManagedClaEntry::from_config(cfg);
+        entry.runtime_handle = Some(Arc::new(RecordingLtpHandle {
+            opened: opened.clone(),
+        }));
+        mgr.register_managed_cla(entry).await;
+
+        let peers = mgr.list_cla_peers("ltp-esp").await?;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, "dtn://esp32c5/");
+
+        mgr.connect_peer("dtn://esp32c5/").await?;
+        assert!(opened.load(Ordering::SeqCst));
+
+        // HQFBP peer extraction by callsign
+        let hq_cfg = ClaConfig {
+            name: "hq-esp".to_string(),
+            enabled: true,
+            advertise: true,
+            aliases: vec![],
+            cla_type: ClaType::Other {
+                cla_type: "hqfbp".to_string(),
+                config: serde_json::json!({
+                    "peers": [
+                        { "callsign": "F4JXQ" }
+                    ]
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            modem_process: None,
+            cat_control: None,
+        };
+        mgr.register_managed_cla(ManagedClaEntry::from_config(hq_cfg))
+            .await;
+        let hq_peers = mgr.list_cla_peers("hq-esp").await?;
+        assert_eq!(hq_peers.len(), 1);
+        assert_eq!(hq_peers[0].id, "F4JXQ");
+
+        // file-cla peer extraction from EID->path map
+        let file_cfg = ClaConfig {
+            name: "file-spool".to_string(),
+            enabled: true,
+            advertise: true,
+            aliases: vec![],
+            cla_type: ClaType::Other {
+                cla_type: "file-cla".to_string(),
+                config: serde_json::json!({
+                    "peers": {
+                        "dtn://sneakernet/": "/var/spool/dtn/in"
+                    }
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            modem_process: None,
+            cat_control: None,
+        };
+        mgr.register_managed_cla(ManagedClaEntry::from_config(file_cfg))
+            .await;
+        let file_peers = mgr.list_cla_peers("file-spool").await?;
+        assert_eq!(file_peers.len(), 1);
+        assert_eq!(file_peers[0].id, "dtn://sneakernet/");
+
         Ok(())
     }
 }
