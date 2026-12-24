@@ -596,6 +596,31 @@ impl InternalStorage {
                     actual_size
                 };
 
+                if let Ok(Some(raw_path)) = conn
+                    .query_row(
+                        "SELECT raw_path FROM retained_bundles WHERE bundle_id = ?1",
+                        params![id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map(Some)
+                    .or_else(|e| {
+                        if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+                            Ok(None)
+                        } else {
+                            Err(e)
+                        }
+                    })
+                {
+                    let retained_dir = self.retained_bundles_dir();
+                    if let Some(safe_path) = Self::is_safe_retained_path(&retained_dir, &raw_path) {
+                        let _ = std::fs::remove_file(safe_path);
+                    }
+                    let _ = conn.execute(
+                        "DELETE FROM retained_bundles WHERE bundle_id = ?1",
+                        params![id],
+                    );
+                }
+
                 current = current.saturating_sub(freed_bytes);
                 if current.saturating_add(incoming_bytes) <= max_storage {
                     break;
@@ -718,6 +743,16 @@ impl InternalStorage {
                 created_at INTEGER NOT NULL,
                 last_used_at INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS retained_bundles (
+                bundle_id TEXT PRIMARY KEY,
+                raw_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                expiry_timestamp INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_retained_bundles_expiry ON retained_bundles(expiry_timestamp);
             "#,
         )?;
 
@@ -1328,7 +1363,306 @@ impl InternalStorage {
             .lock()
             .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
         let count = conn.execute("DELETE FROM files_bundles WHERE id = ?1", params![id])?;
+        drop(conn);
+        let _ = self.delete_retained_bundle(id);
         Ok(count > 0)
+    }
+
+    // =========================================================================
+    // Lifetime-Bounded Raw Bundle Retention (for Chat & Files inspection)
+    // =========================================================================
+
+    /// Maximum raw BPv7 bundle size retained on disk for post-delivery inspection (16 MiB).
+    pub const MAX_RETAINED_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+    /// Default aggregate disk cap for retained raw bundles (64 MiB).
+    pub const DEFAULT_MAX_RETAINED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Returns the directory where lifetime-bounded raw BPv7 bundles are retained.
+    #[must_use]
+    pub fn retained_bundles_dir(&self) -> PathBuf {
+        self.files_dir
+            .parent()
+            .unwrap_or(&self.files_dir)
+            .join("retained_bundles")
+    }
+
+    /// Returns the current Unix timestamp in milliseconds.
+    #[must_use]
+    pub fn current_unix_ms() -> i64 {
+        i64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+    }
+
+    fn retained_bundle_filename(bundle_id: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bundle_id.as_bytes());
+        format!("{}.cbor", hex::encode(hasher.finalize()))
+    }
+
+    fn is_safe_retained_path(dir: &Path, raw_path: &str) -> Option<PathBuf> {
+        let candidate = Path::new(raw_path);
+        if raw_path.is_empty()
+            || candidate
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let sym_meta = std::fs::symlink_metadata(candidate).ok()?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return None;
+        }
+        let canonical_dir = std::fs::canonicalize(dir).ok()?;
+        let canonical_path = std::fs::canonicalize(candidate).ok()?;
+        if canonical_path.starts_with(&canonical_dir) && canonical_path != canonical_dir {
+            Some(canonical_path)
+        } else {
+            None
+        }
+    }
+
+    /// Retains a raw BPv7 bundle on disk until `expiry_timestamp` (Unix ms) for post-delivery
+    /// inspection in Chat and Files.
+    ///
+    /// Returns `Ok(false)` if the bundle is empty, exceeds [`Self::MAX_RETAINED_BUNDLE_BYTES`] or
+    /// the aggregate retained quota, or has an invalid/expired `expiry_timestamp <= now_ms`.
+    pub fn retain_raw_bundle(
+        &self,
+        bundle_id: &str,
+        raw_bytes: &[u8],
+        expiry_timestamp: i64,
+    ) -> anyhow::Result<bool> {
+        let now_ms = Self::current_unix_ms();
+        let _ = self.purge_expired_retained_bundles(now_ms);
+
+        if raw_bytes.is_empty() || raw_bytes.len() > Self::MAX_RETAINED_BUNDLE_BYTES {
+            return Ok(false);
+        }
+        // Reject already-expired or unbounded (<= 0) lifetimes so retained bundles always expire.
+        if expiry_timestamp <= now_ms {
+            return Ok(false);
+        }
+
+        let max_total = self
+            .max_storage_bytes()
+            .min(Self::DEFAULT_MAX_RETAINED_TOTAL_BYTES);
+        let incoming_u64 = raw_bytes.len() as u64;
+        if incoming_u64 > max_total {
+            return Ok(false);
+        }
+
+        let dir = self.retained_bundles_dir();
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let filename = Self::retained_bundle_filename(bundle_id);
+        let target_path = dir.join(&filename);
+        let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let tmp_path = dir.join(format!("{filename}.{}.{nonce}.tmp", std::process::id()));
+
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            if let Err(e) = file.write_all(raw_bytes).and_then(|()| file.flush()) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+
+        let path_str = target_path.to_string_lossy().into_owned();
+        let size = i64::try_from(raw_bytes.len()).unwrap_or(i64::MAX);
+
+        let evicted_paths: Vec<String> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+
+            let mut total_used: u64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(size), 0) FROM retained_bundles WHERE bundle_id != ?1",
+                    params![bundle_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as u64;
+
+            let mut to_evict_ids = Vec::new();
+            let mut to_evict_paths = Vec::new();
+            if total_used.saturating_add(incoming_u64) > max_total {
+                let mut stmt = conn.prepare(
+                    "SELECT bundle_id, raw_path, size FROM retained_bundles WHERE bundle_id != ?1 ORDER BY expiry_timestamp ASC, created_at ASC",
+                )?;
+                let candidates: Vec<(String, String, i64)> = stmt
+                    .query_map(params![bundle_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                drop(stmt);
+
+                for (evict_id, evict_path, evict_size) in candidates {
+                    if total_used.saturating_add(incoming_u64) <= max_total {
+                        break;
+                    }
+                    to_evict_ids.push(evict_id);
+                    to_evict_paths.push(evict_path);
+                    total_used = total_used.saturating_sub(evict_size.max(0) as u64);
+                }
+            }
+
+            for evict_id in &to_evict_ids {
+                let _ = conn.execute(
+                    "DELETE FROM retained_bundles WHERE bundle_id = ?1",
+                    params![evict_id],
+                );
+            }
+
+            conn.execute(
+                r#"
+                INSERT INTO retained_bundles (bundle_id, raw_path, size, expiry_timestamp, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(bundle_id) DO UPDATE SET
+                    raw_path = excluded.raw_path,
+                    size = excluded.size,
+                    expiry_timestamp = excluded.expiry_timestamp
+                "#,
+                params![bundle_id, path_str, size, expiry_timestamp, now_ms],
+            )?;
+
+            to_evict_paths
+        };
+
+        for evict_path in evicted_paths {
+            if let Some(safe_path) = Self::is_safe_retained_path(&dir, &evict_path) {
+                let _ = std::fs::remove_file(safe_path);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Returns the safe on-disk path of a retained raw bundle if it exists and has not expired.
+    ///
+    /// Lazily purges expired or missing records.
+    pub fn get_retained_raw_bundle(
+        &self,
+        bundle_id: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let entry: Option<(String, i64)> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            match conn.query_row(
+                "SELECT raw_path, expiry_timestamp FROM retained_bundles WHERE bundle_id = ?1",
+                params![bundle_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        let Some((raw_path, expiry_timestamp)) = entry else {
+            return Ok(None);
+        };
+
+        if expiry_timestamp > 0 && expiry_timestamp <= now_ms {
+            let _ = self.delete_retained_bundle(bundle_id);
+            return Ok(None);
+        }
+
+        let dir = self.retained_bundles_dir();
+        if let Some(safe_path) = Self::is_safe_retained_path(&dir, &raw_path) {
+            Ok(Some(safe_path))
+        } else {
+            let _ = self.delete_retained_bundle(bundle_id);
+            Ok(None)
+        }
+    }
+
+    /// Deletes a retained raw bundle file and its database record.
+    pub fn delete_retained_bundle(&self, bundle_id: &str) -> anyhow::Result<bool> {
+        let (raw_path, deleted) = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            let raw_path: Option<String> = match conn.query_row(
+                "SELECT raw_path FROM retained_bundles WHERE bundle_id = ?1",
+                params![bundle_id],
+                |r| r.get(0),
+            ) {
+                Ok(p) => Some(p),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+
+            let deleted = conn.execute(
+                "DELETE FROM retained_bundles WHERE bundle_id = ?1",
+                params![bundle_id],
+            )?;
+            (raw_path, deleted)
+        };
+
+        if let Some(path_str) = raw_path {
+            let dir = self.retained_bundles_dir();
+            if let Some(safe_path) = Self::is_safe_retained_path(&dir, &path_str) {
+                let _ = std::fs::remove_file(safe_path);
+            }
+        }
+
+        Ok(deleted > 0)
+    }
+
+    /// Purges all retained raw bundles whose `expiry_timestamp <= now_ms`.
+    pub fn purge_expired_retained_bundles(&self, now_ms: i64) -> anyhow::Result<usize> {
+        let (expired_paths, deleted) = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            let mut stmt =
+                conn.prepare("SELECT raw_path FROM retained_bundles WHERE expiry_timestamp <= ?1")?;
+            let expired_paths: Vec<String> = stmt
+                .query_map(params![now_ms], |r| r.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+
+            let deleted = conn.execute(
+                "DELETE FROM retained_bundles WHERE expiry_timestamp <= ?1",
+                params![now_ms],
+            )?;
+            (expired_paths, deleted)
+        };
+
+        let dir = self.retained_bundles_dir();
+        for path_str in &expired_paths {
+            if let Some(safe_path) = Self::is_safe_retained_path(&dir, path_str) {
+                let _ = std::fs::remove_file(safe_path);
+            }
+        }
+
+        Ok(deleted)
     }
 
     /// Returns the number of unread file bundles.
@@ -1375,12 +1709,19 @@ impl InternalStorage {
             .ok()
             .flatten();
 
-        let next = match (min_files, min_chat) {
-            (Some(f), Some(c)) => Some(f.min(c)),
-            (Some(f), None) => Some(f),
-            (None, Some(c)) => Some(c),
-            (None, None) => None,
-        };
+        let min_retained: Option<i64> = conn
+            .query_row(
+                "SELECT MIN(expiry_timestamp) FROM retained_bundles WHERE expiry_timestamp > 0",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+
+        let next = [min_files, min_chat, min_retained]
+            .into_iter()
+            .flatten()
+            .min();
 
         Ok(next)
     }
@@ -1397,13 +1738,15 @@ impl InternalStorage {
             .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
 
         // 1. Find and remove expired file bundles
-        let mut files_stmt = conn.prepare(
-            "SELECT id, payload_path FROM files_bundles WHERE is_sticky = 0 AND expiry_timestamp > 0 AND expiry_timestamp <= ?1",
-        )?;
-        let expired_files: Vec<(String, String)> = files_stmt
-            .query_map(params![now_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+        let expired_files: Vec<(String, String)> = {
+            let mut files_stmt = conn.prepare(
+                "SELECT id, payload_path FROM files_bundles WHERE is_sticky = 0 AND expiry_timestamp > 0 AND expiry_timestamp <= ?1",
+            )?;
+            files_stmt
+                .query_map(params![now_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect()
+        };
 
         for (id, path) in &expired_files {
             let p = Path::new(path);
@@ -1427,12 +1770,16 @@ impl InternalStorage {
             "DELETE FROM chat_messages WHERE is_sticky = 0 AND expiry_timestamp > 0 AND expiry_timestamp <= ?1",
             params![now_ms],
         )?;
+        drop(conn);
 
-        let total = purged_files + purged_chat;
+        // 3. Purge expired retained raw bundles
+        let purged_retained = self.purge_expired_retained_bundles(now_ms).unwrap_or(0);
+
+        let total = purged_files + purged_chat + purged_retained;
         if total > 0 {
             info!(
-                "Expiration reaper: purged {} expired items (files: {}, chat: {})",
-                total, purged_files, purged_chat
+                "Expiration reaper: purged {} expired items (files: {}, chat: {}, retained_bundles: {})",
+                total, purged_files, purged_chat, purged_retained
             );
         }
 
@@ -3366,6 +3713,74 @@ mod tests {
         assert!(
             storage
                 .get_valid_iam_session(&sess_b1.session_id)?
+                .is_some()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_retained_raw_bundle_lifecycle() -> anyhow::Result<()> {
+        let storage = InternalStorage::new_in_memory()?;
+        let now_ms = InternalStorage::current_unix_ms();
+        let future_exp = now_ms + 60_000;
+        let bundle_id = "dtn://stata/chat@12345.0";
+        let raw_bytes = b"\x9f\x88\x07\x00\xff";
+
+        // Retain valid bundle
+        assert!(storage.retain_raw_bundle(bundle_id, raw_bytes, future_exp)?);
+
+        // Read before expiry
+        let path = storage
+            .get_retained_raw_bundle(bundle_id, now_ms)?
+            .expect("retained bundle should exist before expiry");
+        assert_eq!(std::fs::read(&path)?, raw_bytes);
+
+        // Lazy purge after expiry
+        assert!(
+            storage
+                .get_retained_raw_bundle(bundle_id, future_exp + 1)?
+                .is_none()
+        );
+        assert!(!path.exists(), "expired file must be deleted from disk");
+
+        // Explicit delete
+        let bundle_id_2 = "dtn://statb/files@99999.1";
+        assert!(storage.retain_raw_bundle(bundle_id_2, raw_bytes, future_exp)?);
+        let path_2 = storage
+            .get_retained_raw_bundle(bundle_id_2, now_ms)?
+            .expect("second retained bundle should exist");
+        assert!(storage.delete_retained_bundle(bundle_id_2)?);
+        assert!(!path_2.exists());
+        assert!(
+            storage
+                .get_retained_raw_bundle(bundle_id_2, now_ms)?
+                .is_none()
+        );
+
+        // Empty, unbounded (<= 0), or already-expired bundles are skipped
+        assert!(!storage.retain_raw_bundle("empty", b"", future_exp)?);
+        assert!(!storage.retain_raw_bundle("unbounded", raw_bytes, 0)?);
+        assert!(!storage.retain_raw_bundle("negative", raw_bytes, -5)?);
+        assert!(!storage.retain_raw_bundle("expired", raw_bytes, now_ms - 10)?);
+
+        // Next expiration deadline includes retained_bundles
+        let bundle_id_3 = "dtn://statc/chat@333";
+        assert!(storage.retain_raw_bundle(bundle_id_3, raw_bytes, future_exp)?);
+        assert_eq!(storage.get_next_expiration_deadline()?, Some(future_exp));
+
+        // Aggregate quota LRU eviction
+        let small_storage = InternalStorage::new_in_memory_with_quota(12)?;
+        assert!(small_storage.retain_raw_bundle("b1", b"12345678", now_ms + 10_000)?);
+        assert!(small_storage.retain_raw_bundle("b2", b"abcdefgh", now_ms + 20_000)?);
+        assert!(
+            small_storage
+                .get_retained_raw_bundle("b1", now_ms)?
+                .is_none()
+        );
+        assert!(
+            small_storage
+                .get_retained_raw_bundle("b2", now_ms)?
                 .is_some()
         );
 
