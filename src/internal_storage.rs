@@ -1775,8 +1775,8 @@ impl InternalStorage {
         // 3. Purge expired retained raw bundles
         let purged_retained = self.purge_expired_retained_bundles(now_ms).unwrap_or(0);
 
-        let total = purged_files + purged_chat + purged_retained;
-        if total > 0 {
+        let total = purged_files + purged_chat;
+        if total > 0 || purged_retained > 0 {
             info!(
                 "Expiration reaper: purged {} expired items (files: {}, chat: {}, retained_bundles: {})",
                 total, purged_files, purged_chat, purged_retained
