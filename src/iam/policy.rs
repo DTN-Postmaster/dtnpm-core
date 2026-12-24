@@ -314,6 +314,24 @@ mod tests {
             &["Operator"],
             "http",
             "POST",
+            "/api/v1/bundles/voice-preview",
+            "http:POST:/api/v1/bundles/voice-preview"
+        )));
+        assert!(!engine.allow(&mk_input(
+            "proxy",
+            true,
+            &["Viewer"],
+            "http",
+            "POST",
+            "/api/v1/bundles/voice-preview",
+            "http:POST:/api/v1/bundles/voice-preview"
+        )));
+        assert!(engine.allow(&mk_input(
+            "proxy",
+            true,
+            &["Operator"],
+            "http",
+            "POST",
             "/api/chat/v1/messages",
             "http:POST:/api/chat/v1/messages"
         )));

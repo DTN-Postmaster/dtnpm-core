@@ -462,6 +462,16 @@ fn is_cbor_senml(data: &[u8]) -> bool {
 }
 
 /// Infers the MIME type and whether a payload is binary or textual.
+/// Returns `true` when `data` begins with a valid Codec 2 `.c2` container header
+/// (3-byte magic `0xC0 0xDE 0xC2` followed by version `>= 0.8` in a 7-byte header).
+#[must_use]
+pub fn is_codec2_magic(data: &[u8]) -> bool {
+    data.len() >= 7 && &data[0..3] == b"\xC0\xDE\xC2" && (data[3] > 0 || data[4] >= 8)
+}
+
+/// Infers the MIME type and whether the payload is binary from leading bytes.
+///
+/// Returns `(mime_type, is_binary)`.
 #[must_use]
 pub fn infer_mime_type(data: &[u8]) -> (&'static str, bool) {
     if data.is_empty() {
@@ -505,6 +515,11 @@ pub fn infer_mime_type(data: &[u8]) -> (&'static str, bool) {
             return ("video/x-matroska", true);
         }
         return ("video/webm", true);
+    }
+
+    // Codec 2 .c2 container: 7-byte header (magic 0xC0 0xDE 0xC2, major/minor version >= 0.8, mode/flags)
+    if is_codec2_magic(data) {
+        return ("audio/codec2", true);
     }
 
     // Audio signatures
@@ -1283,6 +1298,24 @@ mod tests {
 
         let mp3_sync = b"\xFF\xFB\x90\x64\x00";
         assert_eq!(infer_mime_type(mp3_sync), ("audio/mpeg", true));
+
+        let c2_valid = b"\xC0\xDE\xC2\x00\x08\x05\x00\x11\x22";
+        assert_eq!(infer_mime_type(c2_valid), ("audio/codec2", true));
+
+        let c2_v1 = b"\xC0\xDE\xC2\x01\x00\x08\x00";
+        assert_eq!(infer_mime_type(c2_v1), ("audio/codec2", true));
+
+        let c2_truncated = b"\xC0\xDE\xC2\x00\x08\x05";
+        assert_eq!(
+            infer_mime_type(c2_truncated),
+            ("application/octet-stream", true)
+        );
+
+        let c2_old_version = b"\xC0\xDE\xC2\x00\x07\x05\x00";
+        assert_eq!(
+            infer_mime_type(c2_old_version),
+            ("application/octet-stream", true)
+        );
     }
 
     #[test]
