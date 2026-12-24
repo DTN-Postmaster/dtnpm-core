@@ -742,7 +742,7 @@ impl ClaManager {
         let console_backlog = console_arc.snapshot(100).await;
         let is_rf = matches!(
             summary.cla_type.to_ascii_lowercase().as_str(),
-            "mercury-arq" | "mercury" | "ltp" | "hqfbp"
+            "mercury-arq" | "mercury" | "ltp" | "hqfbp" | "aprs-kiss" | "aprs"
         );
         let capabilities = ClaCapabilitiesDto {
             supports_kiss_set_hardware: summary
@@ -1244,6 +1244,9 @@ impl ClaManager {
                 {
                     t.disabled_peers.push(canonical_key.clone());
                 }
+                crate::config::cla::ClaType::Other { cla_type, config } => {
+                    set_other_cla_peer_enabled(cla_type, config, &canonical_key, false);
+                }
                 _ => {}
             }
         }
@@ -1285,7 +1288,9 @@ impl ClaManager {
                 crate::config::cla::ClaType::TcpClv4(t) => {
                     t.disabled_peers.retain(|d| d != &canonical_key);
                 }
-                _ => {}
+                crate::config::cla::ClaType::Other { cla_type, config } => {
+                    set_other_cla_peer_enabled(cla_type, config, &canonical_key, true);
+                }
             }
         }
         Ok(())
@@ -2564,7 +2569,10 @@ fn configured_peers_from_cla_type(cla_type: &crate::config::cla::ClaType) -> Vec
                 out.sort_by(|a, b| a.0.cmp(&b.0));
                 return out;
             }
-            if norm != "ltp" && norm != "hqfbp" {
+            if !matches!(
+                norm.as_str(),
+                "cscl-bluetooth" | "bluetooth" | "ltp" | "hqfbp"
+            ) {
                 return Vec::new();
             }
             let Some(peers) = config.get("peers").and_then(|v| v.as_array()) else {
@@ -2574,29 +2582,7 @@ fn configured_peers_from_cla_type(cla_type: &crate::config::cla::ClaType) -> Vec
                 .iter()
                 .filter_map(|item| {
                     let obj = item.as_object()?;
-                    let str_field = |k: &str| {
-                        obj.get(k)
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    };
-                    let id = str_field("address")
-                        .or_else(|| str_field("callsign"))
-                        .or_else(|| str_field("node-id"))
-                        .or_else(|| str_field("node_id"))
-                        .or_else(|| {
-                            obj.get("engine-id")
-                                .or_else(|| obj.get("engine_id"))
-                                .and_then(|v| {
-                                    v.as_u64().map(|n| n.to_string()).or_else(|| {
-                                        v.as_str()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(str::to_string)
-                                    })
-                                })
-                        })?;
+                    let id = extract_other_peer_id(&norm, obj)?;
                     let enabled = obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
                     Some((id, enabled))
                 })
@@ -2718,49 +2704,105 @@ fn extract_configured_peers(cla_type: &crate::config::cla::ClaType) -> Vec<Atlas
                 })
             })
             .collect(),
-        ClaType::Other { config, .. } => config
-            .get("peers")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        if let Some(s) = item.as_str() {
-                            let trimmed = s.trim();
-                            return (!trimmed.is_empty()).then(|| AtlasConfiguredPeer {
-                                target: trimmed.to_string(),
-                                node_id: None,
-                                schedule: None,
-                            });
-                        }
-                        let obj = item.as_object()?;
-                        let target = obj
-                            .get("callsign")
-                            .or_else(|| obj.get("address"))
-                            .or_else(|| obj.get("node-id"))
-                            .or_else(|| obj.get("node_id"))
-                            .and_then(|v| v.as_str())?
-                            .trim()
-                            .to_string();
-                        if target.is_empty() {
-                            return None;
-                        }
-                        let node_id = obj
-                            .get("node-id")
-                            .or_else(|| obj.get("node_id"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        let schedule = obj
-                            .get("schedule")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
-                        Some(AtlasConfiguredPeer {
-                            target,
-                            node_id,
-                            schedule,
+        ClaType::Other { cla_type, config } => {
+            let norm = cla_type.trim().to_ascii_lowercase();
+            let is_bluetooth = matches!(norm.as_str(), "cscl-bluetooth" | "bluetooth");
+            config
+                .get("peers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            if let Some(s) = item.as_str() {
+                                let trimmed = s.trim();
+                                return (!trimmed.is_empty()).then(|| AtlasConfiguredPeer {
+                                    target: if is_bluetooth {
+                                        trimmed.to_ascii_uppercase()
+                                    } else {
+                                        trimmed.to_string()
+                                    },
+                                    node_id: None,
+                                    schedule: None,
+                                });
+                            }
+                            let obj = item.as_object()?;
+                            let target = extract_other_peer_id(&norm, obj)?;
+                            let node_id = obj
+                                .get("node-id")
+                                .or_else(|| obj.get("node_id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let schedule = obj
+                                .get("schedule")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                            Some(AtlasConfiguredPeer {
+                                target,
+                                node_id,
+                                schedule,
+                            })
                         })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+}
+
+fn extract_other_peer_id(
+    norm_cla_type: &str,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let str_field = |k: &str| {
+        obj.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if matches!(norm_cla_type, "cscl-bluetooth" | "bluetooth") {
+        return str_field("mac")
+            .map(|s| s.to_ascii_uppercase())
+            .or_else(|| str_field("node-id"))
+            .or_else(|| str_field("node_id"));
+    }
+    str_field("address")
+        .or_else(|| str_field("callsign"))
+        .or_else(|| str_field("mac").map(|s| s.to_ascii_uppercase()))
+        .or_else(|| str_field("node-id"))
+        .or_else(|| str_field("node_id"))
+        .or_else(|| {
+            obj.get("engine-id")
+                .or_else(|| obj.get("engine_id"))
+                .and_then(|v| {
+                    v.as_u64().map(|n| n.to_string()).or_else(|| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
                     })
-                    .collect()
-            })
-            .unwrap_or_default(),
+                })
+        })
+}
+
+fn set_other_cla_peer_enabled(
+    cla_type: &str,
+    config: &mut serde_json::Value,
+    peer_id: &str,
+    enabled: bool,
+) {
+    let norm = cla_type.trim().to_ascii_lowercase();
+    let Some(peers) = config.get_mut("peers").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for item in peers.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if extract_other_peer_id(&norm, obj).is_some_and(|id| id.eq_ignore_ascii_case(peer_id)) {
+            obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
+        }
     }
 }
 
@@ -4304,6 +4346,279 @@ enabled = false
         let file_peers = mgr.list_cla_peers("file-spool").await?;
         assert_eq!(file_peers.len(), 1);
         assert_eq!(file_peers[0].id, "dtn://sneakernet/");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bluetooth_extract_peers_and_connect_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cla_supervisor::{ClaRuntimeHandle, TncTelemetryDto};
+        use crate::config::cla::ClaType;
+
+        struct RecordingBtHandle {
+            dialed: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        }
+
+        #[hardy_async::async_trait]
+        impl ClaRuntimeHandle for RecordingBtHandle {
+            async fn open_window(
+                &self,
+                peer: Option<String>,
+                _duration: Duration,
+                _until_drained: bool,
+            ) -> Result<(), String> {
+                self.dialed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(peer);
+                Ok(())
+            }
+            async fn snapshot_tnc(&self) -> TncTelemetryDto {
+                TncTelemetryDto::default()
+            }
+            async fn shutdown_and_unregister(&self) {}
+        }
+
+        let bt_type = ClaType::Other {
+            cla_type: "cscl-bluetooth".to_string(),
+            config: serde_json::json!({
+                "adapter": "hci0",
+                "peers": [
+                    { "mac": "04:29:2e:cf:df:b4", "node-id": "dtn://phone/", "enabled": true },
+                    { "mac": "aa:bb:cc:dd:ee:ff", "enabled": false }
+                ]
+            }),
+        };
+
+        let extracted = extract_configured_peers(&bt_type);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].target, "04:29:2E:CF:DF:B4");
+        assert_eq!(extracted[0].node_id.as_deref(), Some("dtn://phone/"));
+        assert_eq!(extracted[1].target, "AA:BB:CC:DD:EE:FF");
+        assert!(extracted[1].node_id.is_none());
+
+        let mgr = ClaManager::new();
+        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cfg = ClaConfig {
+            name: "bt0".to_string(),
+            enabled: true,
+            advertise: true,
+            aliases: vec!["HANDHELD".to_string()],
+            cla_type: bt_type,
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            modem_process: None,
+            cat_control: None,
+        };
+        let mut entry = ManagedClaEntry::from_config(cfg);
+        entry.runtime_handle = Some(Arc::new(RecordingBtHandle {
+            dialed: dialed.clone(),
+        }));
+        mgr.register_managed_cla(entry).await;
+
+        let peers = mgr.list_cla_peers("bt0").await?;
+        assert_eq!(peers.len(), 2);
+        let p0 = peers
+            .iter()
+            .find(|p| p.id == "04:29:2E:CF:DF:B4")
+            .ok_or("phone peer missing")?;
+        assert!(p0.enabled);
+        let p1 = peers
+            .iter()
+            .find(|p| p.id == "AA:BB:CC:DD:EE:FF")
+            .ok_or("disabled peer missing")?;
+        assert!(!p1.enabled);
+
+        // Atlas snapshot surfaces both peers with canonical MAC targets and BLUETOOTH alias.
+        let atlas = mgr.atlas_cla_snapshot().await;
+        assert_eq!(atlas.len(), 1);
+        assert_eq!(
+            atlas[0].effective_aliases,
+            vec!["BLUETOOTH".to_string(), "HANDHELD".to_string()]
+        );
+        assert_eq!(atlas[0].configured_peers.len(), 2);
+        assert_eq!(atlas[0].configured_peers[0].target, "04:29:2E:CF:DF:B4");
+
+        // Case-insensitive connect_peer resolves to normalized uppercase MAC and calls open_window.
+        mgr.connect_peer("04:29:2e:cf:df:b4").await?;
+        assert_eq!(
+            *dialed.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![Some("04:29:2E:CF:DF:B4".to_string())]
+        );
+
+        // Disabled peer cannot be dialed via connect_peer.
+        assert!(mgr.connect_peer("aa:bb:cc:dd:ee:ff").await.is_err());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upsert_and_peer_toggle_lossless_persistence_bluetooth_and_aprs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::config::cla::ClaType;
+
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("config.toml");
+        let initial_toml = r#"# Top-level operator comment
+callsign = "F4JXQ"
+node-id = "dtn://f4jxq/"
+
+[storage]
+# Volatile test storage
+in-memory = true
+
+[[clas]]
+# Bluetooth link to Android phone
+name = "bt0"
+type = "cscl-bluetooth"
+enabled = true
+adapter = "hci0"
+
+[clas.cscl]
+# CSCL framing parameters
+local-mru = 16384
+ack-rto = "15s"
+
+[[clas.peers]]
+# Operator phone
+mac = "04:29:2E:CF:DF:B4"
+node-id = "dtn://phone/"
+enabled = true
+
+[[clas]]
+# VHF 2m APRS gateway
+name = "aprs0"
+type = "aprs-kiss"
+enabled = true
+aliases = ["2M"]
+callsign = "F4JXQ-10"
+kiss-addr = "127.0.0.1:8001"
+local-callsigns = ["F4JXQ"]
+tx-path = ["WIDE1-1", "WIDE2-1"]
+explicit-destinations = ["F4ABC-7"]
+senml-target-eid = "dtn://f4jxq/senml"
+"#;
+        std::fs::write(&cfg_path, initial_toml)?;
+
+        let loaded = crate::config::HamConfig::load(Some(&cfg_path))?;
+        let mgr = ClaManager::new();
+        mgr.configure_runtime(Some(cfg_path.clone()), Some("F4JXQ".to_string()), None)
+            .await;
+        for cla in loaded.clas {
+            mgr.register_managed_cla(ManagedClaEntry::from_config(cla))
+                .await;
+        }
+
+        // Verify get_cla_detail marks aprs-kiss as RF and cscl-bluetooth as non-RF.
+        let bt_detail = mgr.get_cla_detail("bt0").await.ok_or("bt0 missing")?;
+        assert!(!bt_detail.capabilities.is_rf);
+        assert_eq!(bt_detail.summary.effective_aliases, vec!["BLUETOOTH"]);
+        let aprs_detail = mgr.get_cla_detail("aprs0").await.ok_or("aprs0 missing")?;
+        assert!(aprs_detail.capabilities.is_rf);
+        assert_eq!(aprs_detail.summary.effective_aliases, vec!["2M", "APRS"]);
+
+        // 1. disable_peer / enable_peer on Bluetooth peer persists via toml_edit and updates in-memory config.
+        mgr.disable_peer("bt0", "04:29:2e:cf:df:b4").await?;
+        let bt_peers = mgr.list_cla_peers("bt0").await?;
+        assert!(!bt_peers[0].enabled);
+        let bt_cfg_mem = mgr.get_cla_config("bt0").await.ok_or("bt0 missing")?;
+        if let ClaType::Other { config, .. } = &bt_cfg_mem.cla_type {
+            assert_eq!(config["peers"][0]["enabled"], serde_json::json!(false));
+        } else {
+            return Err("expected Other for bt0".into());
+        }
+
+        let after_disable = std::fs::read_to_string(&cfg_path)?;
+        assert!(after_disable.contains("# Top-level operator comment"));
+        assert!(after_disable.contains("# Bluetooth link to Android phone"));
+        assert!(after_disable.contains("# CSCL framing parameters"));
+        assert!(after_disable.contains("# Operator phone"));
+        assert!(after_disable.contains("# VHF 2m APRS gateway"));
+
+        mgr.enable_peer("bt0", "04:29:2E:CF:DF:B4").await?;
+        assert!(mgr.list_cla_peers("bt0").await?[0].enabled);
+
+        // 2. upsert_cla on aprs0 updates fields while preserving comments on both CLAs.
+        let mut aprs_cfg = mgr.get_cla_config("aprs0").await.ok_or("aprs0 missing")?;
+        if let ClaType::Other { config, .. } = &mut aprs_cfg.cla_type {
+            config["tx-path"] = serde_json::json!(["WIDE1-1"]);
+            config["explicit-destinations"] = serde_json::json!(["F4ABC-7", "dtn://k2stat/**"]);
+            config["local-callsigns"] = serde_json::json!(["F4JXQ", "F4JXQ-9"]);
+            config["senml-target-eid"] = serde_json::json!("dtn://f4jxq/wx");
+        }
+        mgr.upsert_cla(aprs_cfg, false, true)
+            .await
+            .map_err(|(code, msg)| format!("upsert aprs0 failed ({code}): {msg}"))?;
+
+        // 3. upsert_cla on bt0 updates nested [clas.cscl] and [[clas.peers]] while preserving comments.
+        let mut bt_cfg = mgr.get_cla_config("bt0").await.ok_or("bt0 missing")?;
+        if let ClaType::Other { config, .. } = &mut bt_cfg.cla_type {
+            config["cscl"]["local-mru"] = serde_json::json!(4096);
+            config["peers"]
+                .as_array_mut()
+                .ok_or("peers array missing")?
+                .push(serde_json::json!({
+                    "mac": "11:22:33:44:55:66",
+                    "node-id": "dtn://tablet/",
+                    "enabled": true
+                }));
+        }
+        mgr.upsert_cla(bt_cfg, false, true)
+            .await
+            .map_err(|(code, msg)| format!("upsert bt0 failed ({code}): {msg}"))?;
+
+        let final_toml = std::fs::read_to_string(&cfg_path)?;
+        for comment in [
+            "# Top-level operator comment",
+            "# Volatile test storage",
+            "# Bluetooth link to Android phone",
+            "# CSCL framing parameters",
+            "# Operator phone",
+            "# VHF 2m APRS gateway",
+        ] {
+            assert!(
+                final_toml.contains(comment),
+                "missing comment '{comment}' in:\n{final_toml}"
+            );
+        }
+
+        let reloaded = crate::config::HamConfig::load(Some(&cfg_path))?;
+        assert_eq!(reloaded.clas.len(), 2);
+        let reloaded_bt = reloaded
+            .clas
+            .iter()
+            .find(|c| c.name == "bt0")
+            .ok_or("bt0 missing")?;
+        if let ClaType::Other { config, .. } = &reloaded_bt.cla_type {
+            assert_eq!(config["cscl"]["local-mru"], serde_json::json!(4096));
+            assert_eq!(config["peers"].as_array().map(Vec::len), Some(2));
+        } else {
+            return Err("expected Other for bt0".into());
+        }
+        let reloaded_aprs = reloaded
+            .clas
+            .iter()
+            .find(|c| c.name == "aprs0")
+            .ok_or("aprs0 missing")?;
+        if let ClaType::Other { config, .. } = &reloaded_aprs.cla_type {
+            assert_eq!(config["tx-path"], serde_json::json!(["WIDE1-1"]));
+            assert_eq!(
+                config["local-callsigns"],
+                serde_json::json!(["F4JXQ", "F4JXQ-9"])
+            );
+            assert_eq!(
+                config["explicit-destinations"],
+                serde_json::json!(["F4ABC-7", "dtn://k2stat/**"])
+            );
+            assert_eq!(
+                config["senml-target-eid"],
+                serde_json::json!("dtn://f4jxq/wx")
+            );
+        } else {
+            return Err("expected Other for aprs0".into());
+        }
 
         Ok(())
     }

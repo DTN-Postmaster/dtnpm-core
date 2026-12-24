@@ -8,10 +8,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Canonical automatic APRS transport aliases for all built-in CLA families.
-pub const BUILTIN_CLA_TRANSPORT_ALIASES: &[&str] = &["TCPCL", "LTP", "HQFBP", "MERCURY", "FILE"];
+pub const BUILTIN_CLA_TRANSPORT_ALIASES: &[&str] = &[
+    "TCPCL",
+    "LTP",
+    "HQFBP",
+    "MERCURY",
+    "FILE",
+    "APRS",
+    "BLUETOOTH",
+];
 
 /// Returns the automatic canonical APRS transport alias for a CLA protocol type
-/// (e.g. `"tcpclv4"` -> `"TCPCL"`, `"ltp"` -> `"LTP"`, `"file-cla"` -> `"FILE"`).
+/// (e.g. `"tcpclv4"` -> `"TCPCL"`, `"ltp"` -> `"LTP"`, `"file-cla"` -> `"FILE"`,
+/// `"aprs-kiss"` -> `"APRS"`, `"cscl-bluetooth"` -> `"BLUETOOTH"`).
 #[must_use]
 pub fn auto_cla_transport_alias(cla_type: &str) -> Option<&'static str> {
     match cla_type.trim().to_ascii_lowercase().as_str() {
@@ -20,6 +29,8 @@ pub fn auto_cla_transport_alias(cla_type: &str) -> Option<&'static str> {
         "hqfbp" => Some("HQFBP"),
         "mercury-arq" | "mercury" => Some("MERCURY"),
         "file-cla" | "file" => Some("FILE"),
+        "aprs-kiss" | "aprs" => Some("APRS"),
+        "cscl-bluetooth" | "bluetooth" => Some("BLUETOOTH"),
         _ => None,
     }
 }
@@ -204,15 +215,44 @@ impl ClaConfig {
     }
 }
 
+/// Parses a TCP probe socket address (`IP:port` or `localhost:port`), requiring `port > 0`.
+///
+/// Resolves `localhost:<port>` to `127.0.0.1:<port>` without performing DNS lookup.
+#[must_use]
+pub fn parse_tcp_probe_addr(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return (addr.port() > 0).then_some(addr);
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return Some(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    None
+}
+
 /// Returns the TCP control/TNC socket address to probe before auto-launching an external modem
-/// for `cfg`, if applicable (`MercuryArq::control_addr`, or `kiss-tcp` `transport.server-addr`
-/// for `ltp` / `hqfbp`).
+/// for `cfg`, if applicable (`MercuryArq::control_addr`, `aprs-kiss` `kiss-addr`, or `kiss-tcp`
+/// `transport.server-addr` for `ltp` / `hqfbp`).
 #[must_use]
 pub fn cla_control_probe_addr(cfg: &ClaConfig) -> Option<SocketAddr> {
     match &cfg.cla_type {
-        ClaType::MercuryArq(m) => Some(m.control_addr),
+        ClaType::MercuryArq(m) => (m.control_addr.port() > 0).then_some(m.control_addr),
         ClaType::Other { cla_type, config } => {
             let norm = cla_type.trim().to_ascii_lowercase();
+            if norm == "aprs-kiss" || norm == "aprs" {
+                return match config
+                    .get("kiss-addr")
+                    .or_else(|| config.get("kiss_addr"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some(s) => parse_tcp_probe_addr(s),
+                    None => Some(SocketAddr::from(([127, 0, 0, 1], 8001))),
+                };
+            }
             if norm != "ltp" && norm != "hqfbp" {
                 return None;
             }
@@ -224,7 +264,7 @@ pub fn cla_control_probe_addr(cfg: &ClaConfig) -> Option<SocketAddr> {
             transport
                 .get("server-addr")
                 .and_then(|v| v.as_str())
-                .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+                .and_then(parse_tcp_probe_addr)
         }
         ClaType::TcpClv4(_) => None,
     }
@@ -631,5 +671,30 @@ grace-period = "15s"
         assert_eq!(partial_cfg.idle_timeout, Some(Duration::from_secs(120)));
         assert_eq!(partial_cfg.grace_period, Some(Duration::from_secs(15)));
         assert_eq!(partial_cfg.connect_timeout, Some(Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn parse_tcp_probe_addr_accepts_ip_and_localhost_and_rejects_port_zero() {
+        assert_eq!(
+            parse_tcp_probe_addr("127.0.0.1:8001"),
+            Some("127.0.0.1:8001".parse().unwrap())
+        );
+        assert_eq!(
+            parse_tcp_probe_addr(" [::1]:8001 "),
+            Some("[::1]:8001".parse().unwrap())
+        );
+        assert_eq!(
+            parse_tcp_probe_addr("localhost:8001"),
+            Some("127.0.0.1:8001".parse().unwrap())
+        );
+        assert_eq!(
+            parse_tcp_probe_addr("LOCALHOST:8300"),
+            Some("127.0.0.1:8300".parse().unwrap())
+        );
+        assert_eq!(parse_tcp_probe_addr("127.0.0.1:0"), None);
+        assert_eq!(parse_tcp_probe_addr("[::1]:0"), None);
+        assert_eq!(parse_tcp_probe_addr("localhost:0"), None);
+        assert_eq!(parse_tcp_probe_addr("example.com:8001"), None);
+        assert_eq!(parse_tcp_probe_addr("not-an-addr"), None);
     }
 }
