@@ -1354,6 +1354,241 @@ impl HamConfig {
         Self::atomic_write_file_0600(config_path, &serialized)
     }
 
+    /// Sets a boolean key in a `toml_edit::TableLike` while preserving existing decor/inline comments.
+    fn set_toml_bool_preserve_decor(table: &mut dyn toml_edit::TableLike, key: &str, val: bool) {
+        if let Some(existing_val) = table.get_mut(key).and_then(|item| item.as_value_mut()) {
+            let decor = existing_val.decor().clone();
+            *existing_val = toml_edit::Value::from(val);
+            *existing_val.decor_mut() = decor;
+        } else {
+            table.insert(key, toml_edit::value(val));
+        }
+    }
+
+    fn toml_value_semantically_eq(a: &toml_edit::Value, b: &toml_edit::Value) -> bool {
+        match (a, b) {
+            (toml_edit::Value::String(sa), toml_edit::Value::String(sb)) => {
+                sa.value() == sb.value()
+            }
+            (toml_edit::Value::Integer(ia), toml_edit::Value::Integer(ib)) => {
+                ia.value() == ib.value()
+            }
+            (toml_edit::Value::Float(fa), toml_edit::Value::Float(fb)) => fa.value() == fb.value(),
+            (toml_edit::Value::Boolean(ba), toml_edit::Value::Boolean(bb)) => {
+                ba.value() == bb.value()
+            }
+            (toml_edit::Value::Array(aa), toml_edit::Value::Array(ab)) => {
+                aa.len() == ab.len()
+                    && aa
+                        .iter()
+                        .zip(ab.iter())
+                        .all(|(x, y)| Self::toml_value_semantically_eq(x, y))
+            }
+            (toml_edit::Value::InlineTable(ta), toml_edit::Value::InlineTable(tb)) => {
+                ta.len() == tb.len()
+                    && ta.iter().all(|(k, va)| {
+                        tb.get(k)
+                            .is_some_and(|vb| Self::toml_value_semantically_eq(va, vb))
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn toml_table_identity(table: &toml_edit::Table, keys: &[&str]) -> Option<String> {
+        for &k in keys {
+            if let Some(item) = table.get(k) {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_ascii_lowercase());
+                    }
+                } else if let Some(i) = item.as_integer() {
+                    return Some(i.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn json_obj_identity(
+        map: &serde_json::Map<String, serde_json::Value>,
+        keys: &[&str],
+    ) -> Option<String> {
+        for &k in keys {
+            if let Some(v) = map.get(k) {
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_ascii_lowercase());
+                    }
+                } else if let Some(u) = v.as_u64() {
+                    return Some(u.to_string());
+                } else if let Some(i) = v.as_i64() {
+                    return Some(i.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn patch_toml_aot_from_json_array(
+        existing_aot: &mut toml_edit::ArrayOfTables,
+        arr: &[serde_json::Value],
+        identity_keys: &[&str],
+        default_true_keys: &[&str],
+    ) -> anyhow::Result<()> {
+        let mut old_tables: Vec<Option<toml_edit::Table>> =
+            existing_aot.iter().cloned().map(Some).collect();
+        let mut new_aot = toml_edit::ArrayOfTables::new();
+
+        for elem in arr {
+            let Some(obj) = elem.as_object() else {
+                continue;
+            };
+            let target_id = Self::json_obj_identity(obj, identity_keys);
+            let matched = target_id.as_deref().and_then(|tid| {
+                old_tables.iter_mut().find_map(|slot| {
+                    let matches = slot
+                        .as_ref()
+                        .and_then(|t| Self::toml_table_identity(t, identity_keys))
+                        .is_some_and(|oid| oid == tid);
+                    if matches { slot.take() } else { None }
+                })
+            });
+
+            if let Some(mut old_table) = matched {
+                Self::patch_toml_table_from_json_object(&mut old_table, obj, default_true_keys)?;
+                new_aot.push(old_table);
+            } else if let toml_edit::Item::Table(t) = Self::json_to_toml_edit_item(elem)? {
+                new_aot.push(t);
+            }
+        }
+
+        *existing_aot = new_aot;
+        Ok(())
+    }
+
+    fn patch_toml_inline_table_from_json_object(
+        inline: &mut toml_edit::InlineTable,
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let existing_keys: Vec<String> = inline.iter().map(|(k, _)| k.to_string()).collect();
+        for k in existing_keys {
+            if !map.contains_key(&k) {
+                inline.remove(&k);
+            }
+        }
+        for (k, v) in map {
+            if let Some(existing_val) = inline.get_mut(k) {
+                if let (Some(sub_map), Some(sub_inline)) =
+                    (v.as_object(), existing_val.as_inline_table_mut())
+                {
+                    Self::patch_toml_inline_table_from_json_object(sub_inline, sub_map)?;
+                    continue;
+                }
+                if let Some(new_val) = Self::json_to_toml_edit_value(v)?
+                    && !Self::toml_value_semantically_eq(existing_val, &new_val)
+                {
+                    let decor = existing_val.decor().clone();
+                    *existing_val = new_val;
+                    *existing_val.decor_mut() = decor;
+                }
+            } else if let Some(new_val) = Self::json_to_toml_edit_value(v)? {
+                inline.insert(k, new_val);
+            }
+        }
+        Ok(())
+    }
+
+    fn patch_toml_table_from_json_object(
+        table: &mut toml_edit::Table,
+        map: &serde_json::Map<String, serde_json::Value>,
+        default_true_keys: &[&str],
+    ) -> anyhow::Result<()> {
+        const PEER_IDENTITY_KEYS: &[&str] = &[
+            "mac",
+            "callsign",
+            "address",
+            "node-id",
+            "node_id",
+            "engine-id",
+            "engine_id",
+        ];
+
+        let existing_keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+        for k in existing_keys {
+            if !map.contains_key(&k) {
+                if default_true_keys.contains(&k.as_str()) {
+                    Self::set_toml_bool_preserve_decor(table, &k, true);
+                } else {
+                    table.remove(&k);
+                }
+            }
+        }
+
+        let mut new_scalars = Vec::new();
+        let mut new_tables = Vec::new();
+        let mut new_aots = Vec::new();
+
+        for (k, v) in map {
+            if let Some(existing_item) = table.get_mut(k) {
+                match v {
+                    serde_json::Value::Object(sub_map) => {
+                        if let Some(sub_table) = existing_item.as_table_mut() {
+                            Self::patch_toml_table_from_json_object(sub_table, sub_map, &[])?;
+                            continue;
+                        }
+                        if let Some(sub_inline) = existing_item.as_inline_table_mut() {
+                            Self::patch_toml_inline_table_from_json_object(sub_inline, sub_map)?;
+                            continue;
+                        }
+                    }
+                    serde_json::Value::Array(arr)
+                        if !arr.is_empty() && arr.iter().all(|e| e.is_object()) =>
+                    {
+                        if let Some(sub_aot) = existing_item.as_array_of_tables_mut() {
+                            let child_default_true: &[&str] =
+                                if k == "peers" { &["enabled"] } else { &[] };
+                            Self::patch_toml_aot_from_json_array(
+                                sub_aot,
+                                arr,
+                                PEER_IDENTITY_KEYS,
+                                child_default_true,
+                            )?;
+                            continue;
+                        }
+                    }
+                    _ => {
+                        if let Some(existing_val) = existing_item.as_value_mut()
+                            && let Some(new_val) = Self::json_to_toml_edit_value(v)?
+                        {
+                            if !Self::toml_value_semantically_eq(existing_val, &new_val) {
+                                let decor = existing_val.decor().clone();
+                                *existing_val = new_val;
+                                *existing_val.decor_mut() = decor;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                *existing_item = Self::json_to_toml_edit_item(v)?;
+            } else {
+                let item = Self::json_to_toml_edit_item(v)?;
+                match item {
+                    toml_edit::Item::Table(_) => new_tables.push((k, item)),
+                    toml_edit::Item::ArrayOfTables(_) => new_aots.push((k, item)),
+                    _ => new_scalars.push((k, item)),
+                }
+            }
+        }
+
+        for (k, item) in new_scalars.into_iter().chain(new_tables).chain(new_aots) {
+            table.insert(k, item);
+        }
+        Ok(())
+    }
+
     /// Patches only `enabled = <bool>` for `cla_name` in-place via `toml_edit` (or legacy YAML with `warn!`)
     /// and atomically writes the config file (`0600` `.tmp` + `fsync` + `rename`).
     pub fn patch_cla_enabled_atomic(
@@ -1369,7 +1604,7 @@ impl HamConfig {
                     if let Some(aot) = clas_item.as_array_of_tables_mut() {
                         for table in aot.iter_mut() {
                             if table.get("name").and_then(|n| n.as_str()) == Some(cla_name) {
-                                table["enabled"] = toml_edit::value(enabled);
+                                Self::set_toml_bool_preserve_decor(table, "enabled", enabled);
                                 found = true;
                                 break;
                             }
@@ -1379,7 +1614,7 @@ impl HamConfig {
                             if let Some(inline) = elem.as_inline_table_mut()
                                 && inline.get("name").and_then(|n| n.as_str()) == Some(cla_name)
                             {
-                                inline.insert("enabled", toml_edit::Value::from(enabled));
+                                Self::set_toml_bool_preserve_decor(inline, "enabled", enabled);
                                 found = true;
                                 break;
                             }
@@ -1421,6 +1656,69 @@ impl HamConfig {
         )
     }
 
+    fn peer_fields_match<'a>(
+        cla_type: &str,
+        peer_id: &str,
+        mut get_str: impl FnMut(&str) -> Option<&'a str>,
+        mut get_int_str: impl FnMut(&str) -> Option<String>,
+    ) -> bool {
+        let norm_type = cla_type.trim().to_ascii_lowercase();
+        let mut str_matches = |key: &str| {
+            get_str(key)
+                .map(str::trim)
+                .is_some_and(|s| s.eq_ignore_ascii_case(peer_id))
+        };
+        if matches!(norm_type.as_str(), "cscl-bluetooth" | "bluetooth") {
+            return str_matches("mac") || str_matches("node-id") || str_matches("node_id");
+        }
+        if str_matches("callsign")
+            || str_matches("address")
+            || str_matches("mac")
+            || str_matches("node-id")
+            || str_matches("node_id")
+        {
+            return true;
+        }
+        for key in ["engine-id", "engine_id"] {
+            if str_matches(key) || get_int_str(key).is_some_and(|s| s == peer_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn toml_peer_matches(peer: &dyn toml_edit::TableLike, cla_type: &str, peer_id: &str) -> bool {
+        Self::peer_fields_match(
+            cla_type,
+            peer_id,
+            |key| peer.get(key).and_then(|v| v.as_str()),
+            |key| {
+                peer.get(key)
+                    .and_then(|v| v.as_integer())
+                    .map(|i| i.to_string())
+            },
+        )
+    }
+
+    fn yaml_peer_matches(pmap: &yaml_serde::Mapping, cla_type: &str, peer_id: &str) -> bool {
+        Self::peer_fields_match(
+            cla_type,
+            peer_id,
+            |key| {
+                pmap.get(yaml_serde::Value::String(key.to_string()))
+                    .and_then(|v| v.as_str())
+            },
+            |key| {
+                pmap.get(yaml_serde::Value::String(key.to_string()))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .map(|u| u.to_string())
+                            .or_else(|| v.as_i64().map(|i| i.to_string()))
+                    })
+            },
+        )
+    }
+
     fn patch_peer_in_toml_table(
         table: &mut dyn toml_edit::TableLike,
         cla_name: &str,
@@ -1430,8 +1728,15 @@ impl HamConfig {
         if table.get("name").and_then(|n| n.as_str()) != Some(cla_name) {
             return None;
         }
-        let cla_type = table.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if cla_type == "tcpclv4" {
+        let cla_type = table
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        if matches!(
+            cla_type.trim().to_ascii_lowercase().as_str(),
+            "tcpclv4" | "tcpcl"
+        ) {
             let mut disabled: Vec<String> = table
                 .get("disabled-peers")
                 .or_else(|| table.get("disabled_peers"))
@@ -1463,23 +1768,17 @@ impl HamConfig {
         if let Some(peers_item) = table.get_mut("peers") {
             if let Some(peers_aot) = peers_item.as_array_of_tables_mut() {
                 for p in peers_aot.iter_mut() {
-                    if p.get("callsign")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(|c| c.eq_ignore_ascii_case(peer_id))
-                    {
-                        p["enabled"] = toml_edit::value(enabled);
+                    if Self::toml_peer_matches(p, &cla_type, peer_id) {
+                        Self::set_toml_bool_preserve_decor(p, "enabled", enabled);
                         return Some(true);
                     }
                 }
             } else if let Some(peers_arr) = peers_item.as_array_mut() {
                 for elem in peers_arr.iter_mut() {
                     if let Some(inline) = elem.as_inline_table_mut()
-                        && inline
-                            .get("callsign")
-                            .and_then(|c| c.as_str())
-                            .is_some_and(|c| c.eq_ignore_ascii_case(peer_id))
+                        && Self::toml_peer_matches(inline, &cla_type, peer_id)
                     {
-                        inline.insert("enabled", toml_edit::Value::from(enabled));
+                        Self::set_toml_bool_preserve_decor(inline, "enabled", enabled);
                         return Some(true);
                     }
                 }
@@ -1552,8 +1851,12 @@ impl HamConfig {
                         let cla_type = entry
                             .get(yaml_serde::Value::String("type".to_string()))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if cla_type == "tcpclv4" {
+                            .unwrap_or("")
+                            .to_string();
+                        if matches!(
+                            cla_type.trim().to_ascii_lowercase().as_str(),
+                            "tcpclv4" | "tcpcl"
+                        ) {
                             let key = yaml_serde::Value::String("disabled-peers".to_string());
                             let mut disabled: Vec<String> = entry
                                 .get(&key)
@@ -1589,10 +1892,7 @@ impl HamConfig {
                         {
                             for p in peers_seq.iter_mut() {
                                 if let yaml_serde::Value::Mapping(pmap) = p
-                                    && pmap
-                                        .get(yaml_serde::Value::String("callsign".to_string()))
-                                        .and_then(|v| v.as_str())
-                                        .is_some_and(|c| c.eq_ignore_ascii_case(peer_id))
+                                    && Self::yaml_peer_matches(pmap, &cla_type, peer_id)
                                 {
                                     pmap.insert(
                                         yaml_serde::Value::String("enabled".to_string()),
@@ -1637,8 +1937,31 @@ impl HamConfig {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
 
         let serialized = if is_toml {
-            let clas_json = serde_json::to_value(clas)?;
-            Self::patch_toml_section_from_json(&existing, "clas", &clas_json)?
+            let mut clas_json = serde_json::to_value(clas)?;
+            Self::strip_json_nulls(&mut clas_json);
+            let mut doc: toml_edit::DocumentMut = if existing.trim().is_empty() {
+                toml_edit::DocumentMut::new()
+            } else {
+                existing.parse::<toml_edit::DocumentMut>()?
+            };
+            if let Some(arr) = clas_json.as_array()
+                && !arr.is_empty()
+                && arr.iter().all(|v| v.is_object())
+                && let Some(existing_aot) =
+                    doc.get_mut("clas").and_then(|i| i.as_array_of_tables_mut())
+            {
+                Self::patch_toml_aot_from_json_array(
+                    existing_aot,
+                    arr,
+                    &["name"],
+                    &["enabled", "advertise", "monitor-beacons"],
+                )?;
+                doc.to_string()
+            } else {
+                let item = Self::json_to_toml_edit_item(&clas_json)?;
+                doc["clas"] = item;
+                doc.to_string()
+            }
         } else {
             tracing::warn!(
                 "Hot-writing legacy YAML config {}: comments and formatting are not preserved; migrate to config.toml for lossless persistence",
@@ -1987,13 +2310,33 @@ outbox = "/tmp/ext/outbox"
             vec!["EXT", "FILE"]
         );
 
-        for cla_type in ["tcpclv4", "ltp", "hqfbp", "mercury-arq", "file-cla"] {
+        for cla_type in [
+            "tcpclv4",
+            "ltp",
+            "hqfbp",
+            "mercury-arq",
+            "file-cla",
+            "aprs-kiss",
+            "aprs",
+            "cscl-bluetooth",
+            "bluetooth",
+        ] {
             let alias = cla::auto_cla_transport_alias(cla_type).unwrap();
             assert!(
                 cla::BUILTIN_CLA_TRANSPORT_ALIASES.contains(&alias),
                 "alias '{alias}' for '{cla_type}' missing from BUILTIN_CLA_TRANSPORT_ALIASES"
             );
         }
+        assert_eq!(cla::auto_cla_transport_alias("aprs-kiss"), Some("APRS"));
+        assert_eq!(cla::auto_cla_transport_alias("aprs"), Some("APRS"));
+        assert_eq!(
+            cla::auto_cla_transport_alias("cscl-bluetooth"),
+            Some("BLUETOOTH")
+        );
+        assert_eq!(
+            cla::auto_cla_transport_alias("bluetooth"),
+            Some("BLUETOOTH")
+        );
     }
 
     #[test]
@@ -2393,5 +2736,322 @@ routes:
                 .to_string()
                 .contains("exceeds maximum supported size")
         );
+    }
+
+    #[test]
+    fn test_cla_control_probe_addr_aprs_kiss() {
+        let aprs_default = cla::ClaConfig {
+            name: "aprs-def".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: cla::ClaType::Other {
+                cla_type: "aprs-kiss".to_string(),
+                config: serde_json::json!({ "callsign": "F4JXQ-10" }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        assert_eq!(
+            cla::cla_control_probe_addr(&aprs_default),
+            Some("127.0.0.1:8001".parse().unwrap())
+        );
+
+        let aprs_custom = cla::ClaConfig {
+            name: "aprs-cust".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: cla::ClaType::Other {
+                cla_type: "aprs".to_string(),
+                config: serde_json::json!({ "kiss-addr": "192.168.1.20:8002" }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        assert_eq!(
+            cla::cla_control_probe_addr(&aprs_custom),
+            Some("192.168.1.20:8002".parse().unwrap())
+        );
+
+        let aprs_localhost = cla::ClaConfig {
+            name: "aprs-local".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: cla::ClaType::Other {
+                cla_type: "aprs-kiss".to_string(),
+                config: serde_json::json!({ "kiss-addr": "localhost:8001" }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        assert_eq!(
+            cla::cla_control_probe_addr(&aprs_localhost),
+            Some("127.0.0.1:8001".parse().unwrap())
+        );
+
+        let aprs_port_zero = cla::ClaConfig {
+            name: "aprs-zero".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: cla::ClaType::Other {
+                cla_type: "aprs-kiss".to_string(),
+                config: serde_json::json!({ "kiss-addr": "127.0.0.1:0" }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        assert_eq!(cla::cla_control_probe_addr(&aprs_port_zero), None);
+    }
+
+    #[test]
+    fn test_lossless_toml_edit_bluetooth_and_aprs_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"# Station main configuration
+callsign = "F4JXQ" # Operator callsign
+node-id = "dtn://f4jxq/"
+
+[storage]
+# Keep storage in memory for tests
+in-memory = true
+
+[[clas]]
+# Bluetooth RFCOMM link to handheld
+name = "bt0"
+type = "cscl-bluetooth"
+enabled = true # Admin enable flag
+adapter = "hci0" # USB dongle
+
+[clas.cscl]
+# Bluetooth CSCL framing parameters
+local-mru = 16384
+ack-rto = "15s"
+
+[[clas.peers]]
+# Primary Android phone
+mac = "04:29:2e:cf:df:b4"
+node-id = "dtn://phone/"
+enabled = true # Phone outbound dial
+
+[[clas]]
+# 2m APRS Direwolf gateway
+name = "aprs0"
+type = "aprs-kiss"
+enabled = true
+aliases = ["2M", "VHF"]
+callsign = "F4JXQ-10"
+kiss-addr = "127.0.0.1:8001" # Local Direwolf
+kiss-port = 0
+local-callsigns = ["F4JXQ", "F4JXQ-7"]
+local-target-eid = "dtn://f4jxq/chat"
+senml-target-eid = "dtn://f4jxq/senml"
+tx-path = ["WIDE1-1", "WIDE2-1"]
+explicit-destinations = ["F4ABC-7", "dtn://k2stat/**"]
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        // 1. Patch Bluetooth peer enabled state via MAC (case-insensitive) preserving all comments.
+        HamConfig::patch_peer_enabled_atomic(&path, "bt0", "04:29:2E:CF:DF:B4", false).unwrap();
+        let after_peer_disable = std::fs::read_to_string(&path).unwrap();
+        for expected_comment in [
+            "# Station main configuration",
+            "# Operator callsign",
+            "# Keep storage in memory for tests",
+            "# Bluetooth RFCOMM link to handheld",
+            "# Admin enable flag",
+            "# USB dongle",
+            "# Bluetooth CSCL framing parameters",
+            "# Primary Android phone",
+            "# Phone outbound dial",
+            "# 2m APRS Direwolf gateway",
+            "# Local Direwolf",
+        ] {
+            assert!(
+                after_peer_disable.contains(expected_comment),
+                "missing comment '{expected_comment}' after peer disable:\n{after_peer_disable}"
+            );
+        }
+        let reloaded = HamConfig::load(Some(&path)).unwrap();
+        assert_eq!(reloaded.clas.len(), 2);
+        if let cla::ClaType::Other { config, .. } = &reloaded.clas[0].cla_type {
+            assert_eq!(config["peers"][0]["enabled"], serde_json::json!(false));
+            assert_eq!(config["cscl"]["local-mru"], serde_json::json!(16384));
+        } else {
+            panic!("expected Other for bt0");
+        }
+
+        // 2. Re-enable peer and update both CLAs via persist_clas_atomic (adding a new scalar on bt0
+        //    and modifying aprs0 fields) — must preserve comments and valid TOML ordering!
+        HamConfig::patch_peer_enabled_atomic(&path, "bt0", "04:29:2E:CF:DF:B4", true).unwrap();
+        let mut clas = HamConfig::load(Some(&path)).unwrap().clas;
+        if let cla::ClaType::Other { config, .. } = &mut clas[0].cla_type {
+            let obj = config.as_object_mut().unwrap();
+            obj.insert("max-sessions".to_string(), serde_json::json!(8));
+            obj["cscl"]["local-mru"] = serde_json::json!(8192);
+            obj["peers"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "mac": "AA:BB:CC:DD:EE:FF",
+                    "node-id": "dtn://tablet/",
+                    "enabled": false
+                }));
+        }
+        if let cla::ClaType::Other { config, .. } = &mut clas[1].cla_type {
+            let obj = config.as_object_mut().unwrap();
+            obj["tx-path"] = serde_json::json!(["WIDE1-1"]);
+            obj["local-callsigns"] = serde_json::json!(["F4JXQ", "F4JXQ-9"]);
+            obj["explicit-destinations"] =
+                serde_json::json!(["F4ABC-7", "F4XYZ-1", "dtn://k2stat/**"]);
+            obj["senml-target-eid"] = serde_json::json!("dtn://f4jxq/telemetry");
+        }
+
+        HamConfig::persist_clas_atomic(&path, &clas).unwrap();
+        let after_persist = std::fs::read_to_string(&path).unwrap();
+        for expected_comment in [
+            "# Station main configuration",
+            "# Operator callsign",
+            "# Keep storage in memory for tests",
+            "# Bluetooth RFCOMM link to handheld",
+            "# Admin enable flag",
+            "# USB dongle",
+            "# Bluetooth CSCL framing parameters",
+            "# Primary Android phone",
+            "# 2m APRS Direwolf gateway",
+            "# Local Direwolf",
+        ] {
+            assert!(
+                after_persist.contains(expected_comment),
+                "missing comment '{expected_comment}' after persist_clas_atomic:\n{after_persist}"
+            );
+        }
+
+        let final_cfg = HamConfig::load(Some(&path)).expect("persisted TOML must round-trip");
+        assert_eq!(final_cfg.clas.len(), 2);
+        assert_eq!(final_cfg.clas[0].effective_aliases(), vec!["BLUETOOTH"]);
+        assert_eq!(
+            final_cfg.clas[1].effective_aliases(),
+            vec!["2M", "APRS", "VHF"]
+        );
+        if let cla::ClaType::Other { config, .. } = &final_cfg.clas[0].cla_type {
+            assert_eq!(config["max-sessions"], serde_json::json!(8));
+            assert_eq!(config["cscl"]["local-mru"], serde_json::json!(8192));
+            assert_eq!(config["cscl"]["ack-rto"], serde_json::json!("15s"));
+            assert_eq!(config["peers"].as_array().unwrap().len(), 2);
+            assert_eq!(config["peers"][0]["enabled"], serde_json::json!(true));
+            assert_eq!(
+                config["peers"][1]["mac"],
+                serde_json::json!("AA:BB:CC:DD:EE:FF")
+            );
+            assert_eq!(config["peers"][1]["enabled"], serde_json::json!(false));
+        } else {
+            panic!("expected Other for bt0");
+        }
+        if let cla::ClaType::Other { config, .. } = &final_cfg.clas[1].cla_type {
+            assert_eq!(config["tx-path"], serde_json::json!(["WIDE1-1"]));
+            assert_eq!(
+                config["local-callsigns"],
+                serde_json::json!(["F4JXQ", "F4JXQ-9"])
+            );
+            assert_eq!(
+                config["explicit-destinations"],
+                serde_json::json!(["F4ABC-7", "F4XYZ-1", "dtn://k2stat/**"])
+            );
+            assert_eq!(
+                config["senml-target-eid"],
+                serde_json::json!("dtn://f4jxq/telemetry")
+            );
+        } else {
+            panic!("expected Other for aprs0");
+        }
+
+        // 3. Clearing all peers on bt0 while [clas.cscl] exists produces valid TOML.
+        let mut clas_no_peers = final_cfg.clas;
+        if let cla::ClaType::Other { config, .. } = &mut clas_no_peers[0].cla_type {
+            config["peers"] = serde_json::json!([]);
+        }
+        HamConfig::persist_clas_atomic(&path, &clas_no_peers).unwrap();
+        let reloaded_empty = HamConfig::load(Some(&path)).expect("empty peers TOML must load");
+        if let cla::ClaType::Other { config, .. } = &reloaded_empty.clas[0].cla_type {
+            assert_eq!(config["peers"], serde_json::json!([]));
+            assert_eq!(config["cscl"]["local-mru"], serde_json::json!(8192));
+        } else {
+            panic!("expected Other for bt0");
+        }
+    }
+
+    #[test]
+    fn test_persist_clas_preserves_inline_cscl_table_comment_and_monitor_beacons() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"callsign = "F4JXQ"
+
+[[clas]]
+name = "bt-inline"
+type = "cscl-bluetooth"
+cscl = { local-mru = 16384, ack-rto = "15s" } # inline CSCL settings
+
+[[clas]]
+name = "hf-mercury"
+type = "mercury-arq"
+monitor-beacons = false # passive RF monitor toggle
+"#;
+        std::fs::write(&path, original).unwrap();
+        let mut clas = HamConfig::load(Some(&path)).unwrap().clas;
+        if let cla::ClaType::Other { config, .. } = &mut clas[0].cla_type {
+            config["cscl"]["local-mru"] = serde_json::json!(8192);
+            config["cscl"]["ack-max-retries"] = serde_json::json!(5);
+        } else {
+            panic!("expected Other for bt-inline");
+        }
+        if let cla::ClaType::MercuryArq(m) = &mut clas[1].cla_type {
+            m.monitor_beacons = true;
+        } else {
+            panic!("expected MercuryArq");
+        }
+
+        HamConfig::persist_clas_atomic(&path, &clas).unwrap();
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains("# inline CSCL settings"),
+            "lost inline CSCL comment:\n{persisted}"
+        );
+        assert!(
+            persisted.contains("# passive RF monitor toggle"),
+            "lost monitor-beacons comment:\n{persisted}"
+        );
+        assert!(
+            persisted.contains("monitor-beacons = true"),
+            "expected monitor-beacons = true:\n{persisted}"
+        );
+
+        let reloaded = HamConfig::load(Some(&path)).expect("must reload cleanly");
+        if let cla::ClaType::Other { config, .. } = &reloaded.clas[0].cla_type {
+            assert_eq!(config["cscl"]["local-mru"], serde_json::json!(8192));
+            assert_eq!(config["cscl"]["ack-rto"], serde_json::json!("15s"));
+            assert_eq!(config["cscl"]["ack-max-retries"], serde_json::json!(5));
+        } else {
+            panic!("expected Other for bt-inline");
+        }
+        if let cla::ClaType::MercuryArq(m) = &reloaded.clas[1].cla_type {
+            assert!(m.monitor_beacons);
+        } else {
+            panic!("expected MercuryArq");
+        }
     }
 }

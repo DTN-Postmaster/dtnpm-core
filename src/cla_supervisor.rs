@@ -560,6 +560,10 @@ pub fn validate_cla_config_dry_run_with_sources(
                         message: "Reed-Solomon rs(255,233) exceeds the 250-byte ESP-NOW MTU; use RaptorQ (e.g. 'gzip, crc32, rq(dlen, 140, 2), h')".to_string(),
                     });
                 }
+            } else if norm == "cscl-bluetooth" || norm == "bluetooth" {
+                validate_bluetooth_cscl_config(config, &mut errors, &mut warnings);
+            } else if norm == "aprs-kiss" || norm == "aprs" {
+                validate_aprs_kiss_config(config, &mut errors, &mut warnings);
             }
         }
         ClaType::TcpClv4(_) => {}
@@ -629,6 +633,874 @@ pub fn validate_cla_config_dry_run_with_sources(
         warnings,
         effective_aliases: cfg.effective_aliases(),
         next_windows_utc,
+    }
+}
+
+fn json_get_alias<'a>(
+    obj: &'a serde_json::Value,
+    kebab: &str,
+    snake: &str,
+) -> Option<&'a serde_json::Value> {
+    obj.get(kebab).or_else(|| obj.get(snake))
+}
+
+fn is_valid_bt_mac(mac: &str) -> bool {
+    let norm = mac.trim();
+    let mut count = 0usize;
+    for part in norm.split(':') {
+        count += 1;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    count == 6
+}
+
+fn is_valid_uuid_str(raw: &str) -> bool {
+    let s = raw
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(raw);
+    let bytes = s.as_bytes();
+    if bytes.len() == 32 {
+        return bytes.iter().all(|b| b.is_ascii_hexdigit());
+    }
+    if bytes.len() == 36 {
+        return bytes.iter().enumerate().all(|(idx, b)| {
+            if matches!(idx, 8 | 13 | 18 | 23) {
+                *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    }
+    false
+}
+
+fn is_valid_ax25_ssid(ssid_str: &str) -> bool {
+    !ssid_str.is_empty()
+        && ssid_str.len() <= 2
+        && ssid_str.bytes().all(|b| b.is_ascii_digit())
+        && ssid_str.parse::<u8>().is_ok_and(|n| n <= 15)
+}
+
+fn is_valid_ax25_callsign(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((base, ssid_str)) = trimmed.split_once('-') {
+        !base.is_empty()
+            && base.len() <= 6
+            && base.bytes().all(|b| b.is_ascii_alphanumeric())
+            && is_valid_ax25_ssid(ssid_str)
+    } else {
+        trimmed.len() <= 6 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+}
+
+fn is_valid_aprs_addressee(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 9 {
+        return false;
+    }
+    if let Some((base, ssid_str)) = trimmed.split_once('-') {
+        !base.is_empty()
+            && base.len() <= 6
+            && base.bytes().all(|b| b.is_ascii_alphanumeric())
+            && is_valid_ax25_ssid(ssid_str)
+    } else {
+        trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+}
+
+fn is_valid_host_port(addr: &str) -> bool {
+    if addr.trim().is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    let host_valid = if host.starts_with('[') || host.ends_with(']') {
+        host.starts_with('[') && host.ends_with(']') && host.len() > 2
+    } else {
+        !host.is_empty()
+    };
+    host_valid && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn validate_non_null_eid_field(field: &str, target: &str, errors: &mut Vec<ClaValidationIssue>) {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed != target {
+        errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("Invalid BPv7 EID '{target}'"),
+        });
+        return;
+    }
+    match trimmed.parse::<hardy_bpv7::eid::Eid>() {
+        Ok(hardy_bpv7::eid::Eid::Null) => errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("{field} cannot be dtn:none"),
+        }),
+        Ok(_) => {}
+        Err(e) => errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("Invalid BPv7 EID '{target}': {e}"),
+        }),
+    }
+}
+
+fn validate_non_local_node_id_field(field: &str, raw: &str, errors: &mut Vec<ClaValidationIssue>) {
+    let normalized = crate::normalize_eid(raw);
+    match normalized.parse::<hardy_bpv7::eid::NodeId>() {
+        Ok(hardy_bpv7::eid::NodeId::LocalNode) => errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("{field} cannot be LocalNode"),
+        }),
+        Ok(_) => {}
+        Err(e) => errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("Invalid NodeId '{raw}': {e}"),
+        }),
+    }
+}
+
+fn validate_required_duration_str(
+    field: &str,
+    val: Option<&serde_json::Value>,
+    errors: &mut Vec<ClaValidationIssue>,
+) {
+    let Some(v) = val else {
+        return;
+    };
+    let Some(s) = v.as_str() else {
+        errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("{field} must be a duration string (expected e.g. '15s', '2m')"),
+        });
+        return;
+    };
+    if s.trim().is_empty() || crate::duration::parse_duration(s).is_err() {
+        errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("Invalid duration '{s}' (expected e.g. '15s', '2m')"),
+        });
+    }
+}
+
+fn validate_optional_duration_str(
+    field: &str,
+    val: Option<&serde_json::Value>,
+    errors: &mut Vec<ClaValidationIssue>,
+) {
+    let Some(v) = val else {
+        return;
+    };
+    if v.is_null() {
+        return;
+    }
+    let Some(s) = v.as_str() else {
+        errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!(
+                "{field} must be a duration string or null (expected e.g. '15s', '2m')"
+            ),
+        });
+        return;
+    };
+    if s.trim().is_empty() || crate::duration::parse_duration(s).is_err() {
+        errors.push(ClaValidationIssue {
+            field: field.to_string(),
+            message: format!("Invalid duration '{s}' (expected e.g. '15s', '2m')"),
+        });
+    }
+}
+
+fn validate_optional_bool(
+    field: &str,
+    val: Option<&serde_json::Value>,
+    errors: &mut Vec<ClaValidationIssue>,
+) -> Option<bool> {
+    let v = val?;
+    if v.is_null() {
+        return None;
+    }
+    match v.as_bool() {
+        Some(b) => Some(b),
+        None => {
+            errors.push(ClaValidationIssue {
+                field: field.to_string(),
+                message: format!("{field} must be a boolean"),
+            });
+            None
+        }
+    }
+}
+
+fn reject_unsupported_snake_case_keys(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+    pairs: &[(&str, &str)],
+    errors: &mut Vec<ClaValidationIssue>,
+) {
+    for &(kebab, snake) in pairs {
+        if obj.contains_key(snake) {
+            let full_snake = if prefix.is_empty() {
+                snake.to_string()
+            } else {
+                format!("{prefix}.{snake}")
+            };
+            let full_kebab = if prefix.is_empty() {
+                kebab.to_string()
+            } else {
+                format!("{prefix}.{kebab}")
+            };
+            errors.push(ClaValidationIssue {
+                field: full_snake.clone(),
+                message: format!(
+                    "Unsupported snake_case key '{full_snake}'; use kebab-case '{full_kebab}'"
+                ),
+            });
+        }
+    }
+}
+
+fn validate_bluetooth_cscl_config(
+    config: &serde_json::Value,
+    errors: &mut Vec<ClaValidationIssue>,
+    warnings: &mut Vec<ClaValidationIssue>,
+) {
+    if let Some(map) = config.as_object() {
+        reject_unsupported_snake_case_keys(
+            map,
+            "",
+            &[
+                ("spp-uuid", "spp_uuid"),
+                ("service-name", "service_name"),
+                ("require-authentication", "require_authentication"),
+                ("local-node-id", "local_node_id"),
+                ("connect-timeout", "connect_timeout"),
+                ("session-idle-close", "session_idle_close"),
+                ("max-sessions", "max_sessions"),
+            ],
+            errors,
+        );
+    }
+
+    if let Some(adapter_val) = config.get("adapter")
+        && !adapter_val.is_null()
+        && adapter_val.as_str().is_none()
+    {
+        errors.push(ClaValidationIssue {
+            field: "adapter".to_string(),
+            message: "adapter must be a string".to_string(),
+        });
+    }
+
+    if let Some(service_val) = config.get("service-name") {
+        match service_val.as_str() {
+            Some(s) if !s.trim().is_empty() => {}
+            Some(_) => errors.push(ClaValidationIssue {
+                field: "service-name".to_string(),
+                message: "service-name cannot be empty".to_string(),
+            }),
+            None => errors.push(ClaValidationIssue {
+                field: "service-name".to_string(),
+                message: "service-name must be a non-empty string".to_string(),
+            }),
+        }
+    }
+
+    if let Some(uuid_val) = config.get("spp-uuid") {
+        match uuid_val.as_str() {
+            Some(uuid_str) if is_valid_uuid_str(uuid_str) => {}
+            Some(uuid_str) => errors.push(ClaValidationIssue {
+                field: "spp-uuid".to_string(),
+                message: format!("Invalid SPP UUID '{uuid_str}'"),
+            }),
+            None => errors.push(ClaValidationIssue {
+                field: "spp-uuid".to_string(),
+                message: "spp-uuid must be a valid UUID string".to_string(),
+            }),
+        }
+    }
+
+    validate_optional_bool("listen", config.get("listen"), errors);
+    if validate_optional_bool(
+        "require-authentication",
+        config.get("require-authentication"),
+        errors,
+    ) == Some(false)
+    {
+        warnings.push(ClaValidationIssue {
+            field: "require-authentication".to_string(),
+            message: "Bluetooth link-layer pairing/authentication is disabled; unpaired devices may connect".to_string(),
+        });
+    }
+
+    if let Some(node_val) = config.get("local-node-id")
+        && !node_val.is_null()
+    {
+        match node_val.as_str() {
+            Some(node_str) if !node_str.trim().is_empty() => {
+                validate_non_local_node_id_field("local-node-id", node_str, errors);
+            }
+            Some(_) => errors.push(ClaValidationIssue {
+                field: "local-node-id".to_string(),
+                message: "local-node-id cannot be empty".to_string(),
+            }),
+            None => errors.push(ClaValidationIssue {
+                field: "local-node-id".to_string(),
+                message: "local-node-id must be a BPv7 NodeId string".to_string(),
+            }),
+        }
+    }
+
+    validate_required_duration_str("connect-timeout", config.get("connect-timeout"), errors);
+    validate_optional_duration_str(
+        "session-idle-close",
+        config.get("session-idle-close"),
+        errors,
+    );
+
+    if let Some(max_sess_val) = config.get("max-sessions")
+        && !max_sess_val.is_null()
+        && max_sess_val
+            .as_u64()
+            .is_none_or(|n| !(1..=u64::from(u16::MAX)).contains(&n))
+    {
+        errors.push(ClaValidationIssue {
+            field: "max-sessions".to_string(),
+            message: "max-sessions must be an integer within 1..=65535".to_string(),
+        });
+    }
+
+    if let Some(cscl) = config.get("cscl") {
+        if let Some(cscl_map) = cscl.as_object() {
+            reject_unsupported_snake_case_keys(
+                cscl_map,
+                "cscl",
+                &[
+                    ("local-mru", "local_mru"),
+                    ("max-tx-mru", "max_tx_mru"),
+                    ("ack-enabled", "ack_enabled"),
+                    ("ack-rto", "ack_rto"),
+                    ("ack-max-retries", "ack_max_retries"),
+                    ("keepalive-idle", "keepalive_idle"),
+                    ("keepalive-max-retries", "keepalive_max_retries"),
+                    ("backpressure-pause-ms", "backpressure_pause_ms"),
+                ],
+                errors,
+            );
+            validate_optional_bool("cscl.ack-enabled", cscl.get("ack-enabled"), errors);
+            for (kebab, max) in [
+                ("local-mru", u64::from(u16::MAX)),
+                ("max-tx-mru", u64::from(u16::MAX)),
+                ("ack-max-retries", u64::from(u8::MAX)),
+                ("keepalive-max-retries", u64::from(u8::MAX)),
+                ("backpressure-pause-ms", u64::from(u16::MAX)),
+            ] {
+                if let Some(val) = cscl.get(kebab)
+                    && !val.is_null()
+                    && val.as_u64().is_none_or(|n| n > max)
+                {
+                    errors.push(ClaValidationIssue {
+                        field: format!("cscl.{kebab}"),
+                        message: format!("cscl.{kebab} must be an integer within 0..={max}"),
+                    });
+                }
+            }
+            validate_required_duration_str("cscl.ack-rto", cscl.get("ack-rto"), errors);
+            validate_optional_duration_str(
+                "cscl.keepalive-idle",
+                cscl.get("keepalive-idle"),
+                errors,
+            );
+        } else if !cscl.is_null() {
+            errors.push(ClaValidationIssue {
+                field: "cscl".to_string(),
+                message: "cscl must be a configuration object".to_string(),
+            });
+        }
+    }
+
+    if let Some(peers_val) = config.get("peers") {
+        if let Some(peers) = peers_val.as_array() {
+            let mut seen_macs = std::collections::HashSet::with_capacity(peers.len());
+            for (idx, peer) in peers.iter().enumerate() {
+                let Some(obj) = peer.as_object() else {
+                    errors.push(ClaValidationIssue {
+                        field: format!("peers.{idx}"),
+                        message: "Bluetooth peer entry must be an object".to_string(),
+                    });
+                    continue;
+                };
+                reject_unsupported_snake_case_keys(
+                    obj,
+                    &format!("peers.{idx}"),
+                    &[("node-id", "node_id")],
+                    errors,
+                );
+                match obj.get("mac").and_then(|v| v.as_str()) {
+                    Some(mac) if is_valid_bt_mac(mac) => {
+                        let norm_mac = mac.trim().to_ascii_uppercase();
+                        if !seen_macs.insert(norm_mac.clone()) {
+                            errors.push(ClaValidationIssue {
+                                field: format!("peers.{idx}.mac"),
+                                message: format!(
+                                    "Duplicate Bluetooth peer MAC address '{norm_mac}'"
+                                ),
+                            });
+                        }
+                    }
+                    Some(mac) => errors.push(ClaValidationIssue {
+                        field: format!("peers.{idx}.mac"),
+                        message: format!(
+                            "Invalid Bluetooth MAC address '{mac}' (expected AA:BB:CC:DD:EE:FF)"
+                        ),
+                    }),
+                    None => errors.push(ClaValidationIssue {
+                        field: format!("peers.{idx}.mac"),
+                        message: "Bluetooth peer MAC address is required".to_string(),
+                    }),
+                }
+                if let Some(nid_val) = obj.get("node-id")
+                    && !nid_val.is_null()
+                {
+                    match nid_val.as_str() {
+                        Some(nid_str) if !nid_str.trim().is_empty() => {
+                            validate_non_local_node_id_field(
+                                &format!("peers.{idx}.node-id"),
+                                nid_str,
+                                errors,
+                            );
+                        }
+                        Some(_) => errors.push(ClaValidationIssue {
+                            field: format!("peers.{idx}.node-id"),
+                            message: "Bluetooth peer node-id cannot be empty".to_string(),
+                        }),
+                        None => errors.push(ClaValidationIssue {
+                            field: format!("peers.{idx}.node-id"),
+                            message: "Bluetooth peer node-id must be a BPv7 NodeId string"
+                                .to_string(),
+                        }),
+                    }
+                }
+                validate_optional_bool(&format!("peers.{idx}.enabled"), obj.get("enabled"), errors);
+            }
+        } else if !peers_val.is_null() {
+            errors.push(ClaValidationIssue {
+                field: "peers".to_string(),
+                message: "Bluetooth peers must be an array".to_string(),
+            });
+        }
+    }
+}
+
+fn validate_aprs_u64_range(
+    config: &serde_json::Value,
+    kebab: &str,
+    snake: &str,
+    min: u64,
+    max: u64,
+    errors: &mut Vec<ClaValidationIssue>,
+) -> Option<u64> {
+    let val = json_get_alias(config, kebab, snake)?;
+    if val.is_null() {
+        return None;
+    }
+    match val.as_u64() {
+        Some(n) if n >= min && n <= max => Some(n),
+        _ => {
+            errors.push(ClaValidationIssue {
+                field: kebab.to_string(),
+                message: format!("{kebab} must be within {min}..={max}"),
+            });
+            None
+        }
+    }
+}
+
+fn validate_aprs_kiss_config(
+    config: &serde_json::Value,
+    errors: &mut Vec<ClaValidationIssue>,
+    warnings: &mut Vec<ClaValidationIssue>,
+) {
+    match config.get("callsign") {
+        Some(val) => match val.as_str() {
+            Some(cs) if cs.trim().is_empty() => warnings.push(ClaValidationIssue {
+                field: "callsign".to_string(),
+                message: "callsign is empty; station root callsign will be inherited if configured, otherwise startup will fail".to_string(),
+            }),
+            Some(cs) if !is_valid_ax25_callsign(cs) => errors.push(ClaValidationIssue {
+                field: "callsign".to_string(),
+                message: format!(
+                    "Invalid AX.25 callsign '{cs}' (expected 1..=6 alnum + optional -0..=15)"
+                ),
+            }),
+            Some(_) => {}
+            None => errors.push(ClaValidationIssue {
+                field: "callsign".to_string(),
+                message: "callsign must be an AX.25 callsign string".to_string(),
+            }),
+        },
+        None => warnings.push(ClaValidationIssue {
+            field: "callsign".to_string(),
+            message: "callsign is omitted; station root callsign will be inherited if configured, otherwise startup will fail".to_string(),
+        }),
+    }
+
+    if let Some(addr_val) = json_get_alias(config, "kiss-addr", "kiss_addr")
+        && addr_val.as_str().is_none_or(|s| !is_valid_host_port(s))
+    {
+        errors.push(ClaValidationIssue {
+            field: "kiss-addr".to_string(),
+            message: "Valid 'host:port' endpoint (port 1..=65535) is required for kiss-addr"
+                .to_string(),
+        });
+    }
+
+    validate_aprs_u64_range(config, "kiss-port", "kiss_port", 0, 15, errors);
+
+    if let Some(tocall_val) = config.get("tocall") {
+        match tocall_val.as_str() {
+            Some(tocall) if !tocall.trim().is_empty() && is_valid_ax25_callsign(tocall) => {}
+            Some(tocall) if tocall.trim().is_empty() => errors.push(ClaValidationIssue {
+                field: "tocall".to_string(),
+                message: "tocall cannot be empty".to_string(),
+            }),
+            Some(tocall) => errors.push(ClaValidationIssue {
+                field: "tocall".to_string(),
+                message: format!("Invalid AX.25 tocall '{tocall}'"),
+            }),
+            None => errors.push(ClaValidationIssue {
+                field: "tocall".to_string(),
+                message: "tocall must be a valid AX.25 callsign string".to_string(),
+            }),
+        }
+    }
+
+    if let Some(tx_path) = json_get_alias(config, "tx-path", "tx_path")
+        && !tx_path.is_null()
+    {
+        if let Some(arr) = tx_path.as_array() {
+            if arr.len() > 8 {
+                errors.push(ClaValidationIssue {
+                    field: "tx-path".to_string(),
+                    message: "tx-path cannot exceed 8 AX.25 digipeater hops".to_string(),
+                });
+            }
+            for (idx, hop) in arr.iter().enumerate() {
+                if hop.as_str().is_none_or(|s| !is_valid_ax25_callsign(s)) {
+                    errors.push(ClaValidationIssue {
+                        field: format!("tx-path.{idx}"),
+                        message: "Invalid AX.25 digipeater callsign in tx-path".to_string(),
+                    });
+                }
+            }
+        } else {
+            errors.push(ClaValidationIssue {
+                field: "tx-path".to_string(),
+                message: "tx-path must be an array of AX.25 digipeater callsigns".to_string(),
+            });
+        }
+    }
+
+    if let Some(locals) = json_get_alias(config, "local-callsigns", "local_callsigns")
+        && !locals.is_null()
+    {
+        if let Some(arr) = locals.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                if item.as_str().is_none_or(|s| !is_valid_aprs_addressee(s)) {
+                    errors.push(ClaValidationIssue {
+                        field: format!("local-callsigns.{idx}"),
+                        message: "Invalid APRS addressee in local-callsigns".to_string(),
+                    });
+                }
+            }
+        } else {
+            errors.push(ClaValidationIssue {
+                field: "local-callsigns".to_string(),
+                message: "local-callsigns must be an array of callsigns".to_string(),
+            });
+        }
+    }
+
+    if let Some(target_val) = json_get_alias(config, "local-target-eid", "local_target_eid")
+        && !target_val.is_null()
+    {
+        match target_val.as_str() {
+            Some(target) => validate_non_null_eid_field("local-target-eid", target, errors),
+            None => errors.push(ClaValidationIssue {
+                field: "local-target-eid".to_string(),
+                message: "local-target-eid must be a BPv7 EID string".to_string(),
+            }),
+        }
+    }
+
+    if let Some(target_val) = json_get_alias(config, "senml-target-eid", "senml_target_eid")
+        && !target_val.is_null()
+    {
+        match target_val.as_str() {
+            Some(target) => validate_non_null_eid_field("senml-target-eid", target, errors),
+            None => errors.push(ClaValidationIssue {
+                field: "senml-target-eid".to_string(),
+                message: "senml-target-eid must be a BPv7 EID string".to_string(),
+            }),
+        }
+    }
+
+    if let Some(gw_val) = config
+        .get("gateway-peer-eid")
+        .or_else(|| config.get("gateway_peer_eid"))
+        .or_else(|| config.get("gateway-eid"))
+        .or_else(|| config.get("gateway_eid"))
+    {
+        match gw_val.as_str() {
+            Some(gw) if !gw.trim().is_empty() => {
+                validate_non_local_node_id_field("gateway-peer-eid", gw, errors);
+            }
+            Some(_) => errors.push(ClaValidationIssue {
+                field: "gateway-peer-eid".to_string(),
+                message: "gateway-peer-eid cannot be empty".to_string(),
+            }),
+            None => errors.push(ClaValidationIssue {
+                field: "gateway-peer-eid".to_string(),
+                message: "gateway-peer-eid must be a BPv7 NodeId string".to_string(),
+            }),
+        }
+    }
+
+    if let Some(node_val) = json_get_alias(config, "local-node-id", "local_node_id")
+        && !node_val.is_null()
+    {
+        match node_val.as_str() {
+            Some(node_str) if !node_str.trim().is_empty() => {
+                validate_non_local_node_id_field("local-node-id", node_str, errors);
+            }
+            Some(_) => errors.push(ClaValidationIssue {
+                field: "local-node-id".to_string(),
+                message: "local-node-id cannot be empty".to_string(),
+            }),
+            None => errors.push(ClaValidationIssue {
+                field: "local-node-id".to_string(),
+                message: "local-node-id must be a BPv7 NodeId string".to_string(),
+            }),
+        }
+    }
+
+    if let Some(policy_val) = json_get_alias(config, "ingress-policy-path", "ingress_policy_path")
+        && !policy_val.is_null()
+    {
+        match policy_val.as_str() {
+            Some(path_str) => {
+                let p = std::path::Path::new(path_str);
+                if path_str.trim().is_empty() {
+                    errors.push(ClaValidationIssue {
+                        field: "ingress-policy-path".to_string(),
+                        message: "ingress-policy-path cannot be empty".to_string(),
+                    });
+                } else if p
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    errors.push(ClaValidationIssue {
+                        field: "ingress-policy-path".to_string(),
+                        message: "ingress-policy-path must not contain '..' path traversal"
+                            .to_string(),
+                    });
+                }
+            }
+            None => errors.push(ClaValidationIssue {
+                field: "ingress-policy-path".to_string(),
+                message: "ingress-policy-path must be a file path string".to_string(),
+            }),
+        }
+    }
+
+    if let Some(dests) = config
+        .get("explicit-destinations")
+        .or_else(|| config.get("explicit_destinations"))
+        .or_else(|| config.get("routes"))
+        && !dests.is_null()
+    {
+        if let Some(arr) = dests.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(raw) = item.as_str() else {
+                    errors.push(ClaValidationIssue {
+                        field: format!("explicit-destinations.{idx}"),
+                        message: "explicit-destinations entries must be strings".to_string(),
+                    });
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    errors.push(ClaValidationIssue {
+                        field: format!("explicit-destinations.{idx}"),
+                        message: "explicit-destinations entries cannot be empty".to_string(),
+                    });
+                } else if trimmed.starts_with("dtn:") || trimmed.starts_with("ipn:") {
+                    let norm = match trimmed {
+                        "dtn://**" => "dtn:**",
+                        "ipn://**" => "ipn:**",
+                        other => other,
+                    };
+                    if norm.parse::<hardy_eid_patterns::EidPattern>().is_err() {
+                        errors.push(ClaValidationIssue {
+                            field: format!("explicit-destinations.{idx}"),
+                            message: format!("Invalid EID pattern '{trimmed}'"),
+                        });
+                    }
+                } else if !is_valid_aprs_addressee(trimmed) {
+                    errors.push(ClaValidationIssue {
+                        field: format!("explicit-destinations.{idx}"),
+                        message: format!(
+                            "Invalid APRS destination callsign or EID pattern '{trimmed}'"
+                        ),
+                    });
+                }
+            }
+        } else {
+            errors.push(ClaValidationIssue {
+                field: "explicit-destinations".to_string(),
+                message: "explicit-destinations must be an array of callsigns or EID patterns"
+                    .to_string(),
+            });
+        }
+    }
+
+    validate_aprs_u64_range(config, "max-spray-quota", "max_spray_quota", 1, 16, errors);
+    validate_aprs_u64_range(
+        config,
+        "max-lifetime-secs",
+        "max_lifetime_secs",
+        1,
+        30 * 86_400,
+        errors,
+    );
+    validate_aprs_u64_range(config, "max-hop-limit", "max_hop_limit", 1, 32, errors);
+    validate_aprs_u64_range(
+        config,
+        "dedup-ttl-secs",
+        "dedup_ttl_secs",
+        1,
+        7 * 86_400,
+        errors,
+    );
+    validate_aprs_u64_range(
+        config,
+        "dedup-max-entries",
+        "dedup_max_entries",
+        1,
+        65_536,
+        errors,
+    );
+    validate_aprs_u64_range(
+        config,
+        "telemetry-meta-max-stations",
+        "telemetry_meta_max_stations",
+        1,
+        4096,
+        errors,
+    );
+    validate_aprs_u64_range(
+        config,
+        "telemetry-meta-ttl-secs",
+        "telemetry_meta_ttl_secs",
+        1,
+        7 * 86_400,
+        errors,
+    );
+    validate_aprs_u64_range(config, "max-pending-tx", "max_pending_tx", 1, 1024, errors);
+
+    if let Some(delays) = json_get_alias(config, "tx-retry-delays-secs", "tx_retry_delays_secs")
+        && !delays.is_null()
+    {
+        if let Some(arr) = delays.as_array() {
+            if arr.len() > 10 {
+                errors.push(ClaValidationIssue {
+                    field: "tx-retry-delays-secs".to_string(),
+                    message: "tx-retry-delays-secs cannot exceed 10 steps".to_string(),
+                });
+            }
+            for (idx, step) in arr.iter().enumerate() {
+                if step.as_u64().is_none_or(|d| d == 0 || d > 86_400) {
+                    errors.push(ClaValidationIssue {
+                        field: format!("tx-retry-delays-secs.{idx}"),
+                        message: "Retry delay must be within 1..=86400 seconds".to_string(),
+                    });
+                }
+            }
+        } else {
+            errors.push(ClaValidationIssue {
+                field: "tx-retry-delays-secs".to_string(),
+                message: "tx-retry-delays-secs must be an array of integers".to_string(),
+            });
+        }
+    }
+
+    validate_aprs_u64_range(
+        config,
+        "rf-rate-limit-per-min",
+        "rf_rate_limit_per_min",
+        1,
+        u64::from(u32::MAX),
+        errors,
+    );
+    validate_aprs_u64_range(
+        config,
+        "rate-limit-bytes-per-sec",
+        "rate_limit_bytes_per_sec",
+        1,
+        i64::MAX as u64,
+        errors,
+    );
+    validate_aprs_u64_range(
+        config,
+        "burst-capacity-bytes",
+        "burst_capacity_bytes",
+        1,
+        i64::MAX as u64,
+        errors,
+    );
+
+    let init_present = json_get_alias(config, "reconnect-initial-ms", "reconnect_initial_ms")
+        .is_some_and(|v| !v.is_null());
+    let init_ms = validate_aprs_u64_range(
+        config,
+        "reconnect-initial-ms",
+        "reconnect_initial_ms",
+        1,
+        3_600_000,
+        errors,
+    );
+    let max_present = json_get_alias(config, "reconnect-max-ms", "reconnect_max_ms")
+        .is_some_and(|v| !v.is_null());
+    let max_ms = validate_aprs_u64_range(
+        config,
+        "reconnect-max-ms",
+        "reconnect_max_ms",
+        1,
+        3_600_000,
+        errors,
+    );
+    if (!init_present || init_ms.is_some()) && (!max_present || max_ms.is_some()) {
+        let eff_init = init_ms.unwrap_or(1_000);
+        let eff_max = max_ms.unwrap_or(60_000);
+        if eff_max < eff_init {
+            let field = if max_present {
+                "reconnect-max-ms"
+            } else {
+                "reconnect-initial-ms"
+            };
+            errors.push(ClaValidationIssue {
+                field: field.to_string(),
+                message: format!(
+                    "reconnect-initial-ms ({eff_init}) cannot exceed reconnect-max-ms ({eff_max})"
+                ),
+            });
+        }
     }
 }
 
@@ -1442,5 +2314,316 @@ mod tests {
         let res = validate_managed_process_config(&cfg, &policy, ConfigTrustSource::LocalFile);
         assert!(res.is_err(), "symlink pointing into /tmp must be rejected");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validate_dry_run_bluetooth_cscl_and_aprs_kiss() {
+        // 1. Valid cscl-bluetooth config
+        let bt_ok = ClaConfig {
+            name: "bt0".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "cscl-bluetooth".to_string(),
+                config: serde_json::json!({
+                    "adapter": "hci0",
+                    "spp-uuid": "00001101-0000-1000-8000-00805f9b34fb",
+                    "require-authentication": false,
+                    "connect-timeout": "30s",
+                    "session-idle-close": "25s",
+                    "cscl": {
+                        "local-mru": 16384,
+                        "ack-rto": "15s",
+                        "keepalive-idle": "15s"
+                    },
+                    "peers": [
+                        { "mac": "04:29:2e:cf:df:b4", "node-id": "dtn://phone/", "enabled": true }
+                    ]
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: vec!["MOBILE".to_string()],
+            modem_process: None,
+            cat_control: None,
+        };
+        let res = validate_cla_config_dry_run(&bt_ok, 0);
+        assert!(res.valid, "errors: {:?}", res.errors);
+        assert_eq!(res.effective_aliases, vec!["BLUETOOTH", "MOBILE"]);
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.field == "require-authentication")
+        );
+
+        // 2. Invalid cscl-bluetooth config (bad UUID + bad MAC)
+        let bt_bad = ClaConfig {
+            name: "bt-bad".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "cscl-bluetooth".to_string(),
+                config: serde_json::json!({
+                    "spp-uuid": "not-a-uuid",
+                    "peers": [
+                        { "mac": "ZZ:BB:CC:DD:EE:FF" }
+                    ]
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let res_bad = validate_cla_config_dry_run(&bt_bad, 0);
+        assert!(!res_bad.valid);
+        assert!(res_bad.errors.iter().any(|e| e.field == "spp-uuid"));
+        assert!(res_bad.errors.iter().any(|e| e.field == "peers.0.mac"));
+
+        // 3. Valid aprs-kiss config
+        let aprs_ok = ClaConfig {
+            name: "aprs0".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "aprs-kiss".to_string(),
+                config: serde_json::json!({
+                    "callsign": "F4JXQ-10",
+                    "kiss-addr": "127.0.0.1:8001",
+                    "kiss-port": 0,
+                    "local-callsigns": ["F4JXQ", "F4JXQ-7"],
+                    "local-target-eid": "dtn://f4jxq/chat",
+                    "senml-target-eid": "dtn://f4jxq/senml",
+                    "tx-path": ["WIDE1-1", "WIDE2-1"],
+                    "explicit-destinations": ["F4ABC-7", "dtn://k2stat/**"],
+                    "max-spray-quota": 4,
+                    "max-hop-limit": 8
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: vec!["2m".to_string()],
+            modem_process: None,
+            cat_control: None,
+        };
+        let res_aprs = validate_cla_config_dry_run(&aprs_ok, 0);
+        assert!(res_aprs.valid, "errors: {:?}", res_aprs.errors);
+        assert_eq!(res_aprs.effective_aliases, vec!["2M", "APRS"]);
+
+        // 4. Invalid aprs-kiss config (bad kiss-addr, bad kiss-port, traversal, over cap)
+        let aprs_bad = ClaConfig {
+            name: "aprs-bad".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "aprs-kiss".to_string(),
+                config: serde_json::json!({
+                    "callsign": "TOOLONG123",
+                    "kiss-addr": "127.0.0.1",
+                    "kiss-port": 16,
+                    "ingress-policy-path": "/etc/dtnpm/../secret.rego",
+                    "max-spray-quota": 17,
+                    "senml-target-eid": "dtn:none"
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let res_aprs_bad = validate_cla_config_dry_run(&aprs_bad, 0);
+        assert!(!res_aprs_bad.valid);
+        assert!(res_aprs_bad.errors.iter().any(|e| e.field == "callsign"));
+        assert!(res_aprs_bad.errors.iter().any(|e| e.field == "kiss-addr"));
+        assert!(res_aprs_bad.errors.iter().any(|e| e.field == "kiss-port"));
+        assert!(
+            res_aprs_bad
+                .errors
+                .iter()
+                .any(|e| e.field == "ingress-policy-path")
+        );
+        assert!(
+            res_aprs_bad
+                .errors
+                .iter()
+                .any(|e| e.field == "max-spray-quota")
+        );
+        assert!(
+            res_aprs_bad
+                .errors
+                .iter()
+                .any(|e| e.field == "senml-target-eid")
+        );
+    }
+
+    #[test]
+    fn test_validate_dry_run_bluetooth_strict_types_snake_case_dups_and_durations() {
+        let bt_edge = ClaConfig {
+            name: "bt-strict".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "cscl-bluetooth".to_string(),
+                config: serde_json::json!({
+                    "spp-uuid": " 00001101-0000-1000-8000-00805f9b34fb ",
+                    "spp_uuid": "00001101-0000-1000-8000-00805f9b34fb",
+                    "listen": "yes",
+                    "require-authentication": 1,
+                    "local-node-id": "",
+                    "connect-timeout": null,
+                    "session-idle-close": 42,
+                    "max-sessions": 0,
+                    "cscl": {
+                        "local_mru": 8192,
+                        "ack-enabled": "true",
+                        "ack-rto": null,
+                        "keepalive-idle": 15
+                    },
+                    "peers": [
+                        { "mac": "04:29:2e:cf:df:b4", "node_id": "dtn://phone/", "enabled": "yes" },
+                        { "mac": "04:29:2E:CF:DF:B4", "node-id": 123 }
+                    ]
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let res = validate_cla_config_dry_run(&bt_edge, 0);
+        assert!(!res.valid);
+        for expected_field in [
+            "spp-uuid",
+            "spp_uuid",
+            "listen",
+            "require-authentication",
+            "local-node-id",
+            "connect-timeout",
+            "session-idle-close",
+            "max-sessions",
+            "cscl.local_mru",
+            "cscl.ack-enabled",
+            "cscl.ack-rto",
+            "cscl.keepalive-idle",
+            "peers.0.node_id",
+            "peers.0.enabled",
+            "peers.1.mac",
+            "peers.1.node-id",
+        ] {
+            assert!(
+                res.errors.iter().any(|e| e.field == expected_field),
+                "expected error on '{expected_field}', got: {:?}",
+                res.errors
+            );
+        }
+
+        // Null optional durations are accepted while null required durations fail.
+        let bt_null_opt = ClaConfig {
+            name: "bt-opt".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "cscl-bluetooth".to_string(),
+                config: serde_json::json!({
+                    "connect-timeout": "30s",
+                    "session-idle-close": null,
+                    "max-sessions": 16,
+                    "cscl": {
+                        "ack-rto": "15s",
+                        "keepalive-idle": null
+                    }
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let res_opt = validate_cla_config_dry_run(&bt_null_opt, 0);
+        assert!(res_opt.valid, "errors: {:?}", res_opt.errors);
+    }
+
+    #[test]
+    fn test_validate_dry_run_aprs_strict_types_empty_strings_reconnect_and_toml_int_cap() {
+        let over_i64_max: u64 = (i64::MAX as u64) + 1;
+        let aprs_edge = ClaConfig {
+            name: "aprs-strict".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "aprs-kiss".to_string(),
+                config: serde_json::json!({
+                    "callsign": 1234,
+                    "tocall": "",
+                    "gateway-peer-eid": "",
+                    "local-target-eid": "",
+                    "senml-target-eid": 42,
+                    "local-node-id": 99,
+                    "ingress-policy-path": 123,
+                    "rate-limit-bytes-per-sec": over_i64_max,
+                    "burst-capacity-bytes": over_i64_max,
+                    "reconnect-initial-ms": 120_000
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let res = validate_cla_config_dry_run(&aprs_edge, 0);
+        assert!(!res.valid);
+        for expected_field in [
+            "callsign",
+            "tocall",
+            "gateway-peer-eid",
+            "local-target-eid",
+            "senml-target-eid",
+            "local-node-id",
+            "ingress-policy-path",
+            "rate-limit-bytes-per-sec",
+            "burst-capacity-bytes",
+            "reconnect-initial-ms",
+        ] {
+            assert!(
+                res.errors.iter().any(|e| e.field == expected_field),
+                "expected error on '{expected_field}', got: {:?}",
+                res.errors
+            );
+        }
+
+        // Empty callsign warns (since root callsign can be inherited at runtime) without blocking dry-run.
+        let aprs_empty_cs = ClaConfig {
+            name: "aprs-inherit".to_string(),
+            enabled: true,
+            advertise: true,
+            cla_type: ClaType::Other {
+                cla_type: "aprs-kiss".to_string(),
+                config: serde_json::json!({
+                    "callsign": "",
+                    "kiss-addr": "127.0.0.1:8001"
+                }),
+            },
+            policy: None,
+            schedule: None,
+            max_retries: None,
+            aliases: Vec::new(),
+            modem_process: None,
+            cat_control: None,
+        };
+        let res_warn = validate_cla_config_dry_run(&aprs_empty_cs, 0);
+        assert!(res_warn.valid, "errors: {:?}", res_warn.errors);
+        assert!(res_warn.warnings.iter().any(|w| w.field == "callsign"));
     }
 }
