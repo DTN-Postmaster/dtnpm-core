@@ -53,6 +53,42 @@ fn default_auth_status() -> String {
     "unsigned".to_string()
 }
 
+/// Detailed metadata of the BPv7 Primary Block (Block #0).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrimaryBlockInfo {
+    pub version: u64,
+    pub flags: Vec<String>,
+    pub crc_type: String,
+    pub destination: String,
+    pub source: String,
+    pub report_to: String,
+    pub creation_timestamp_ms: u64,
+    pub sequence_number: u64,
+    pub lifetime_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_adu_length: Option<u64>,
+}
+
+/// Detailed metadata of a single BPv7 canonical or extension block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleBlockInfo {
+    pub block_number: u64,
+    pub block_type_code: u64,
+    pub block_type_name: String,
+    pub is_known: bool,
+    pub crc_type: String,
+    pub flags: Vec<String>,
+    pub data_size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hex_dump: Option<String>,
+    #[serde(default)]
+    pub hex_dump_truncated: bool,
+}
+
 /// Detailed metadata of a stored BPv7 bundle including payload preview.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleDetail {
@@ -70,10 +106,16 @@ pub struct BundleDetail {
     pub storage_name: Option<String>,
     pub payload_preview: Option<String>,
     pub hex_dump: Option<String>,
+    #[serde(default)]
+    pub hex_dump_truncated: bool,
     #[serde(default = "default_auth_status")]
     pub auth_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_extensions: Option<crate::mesh_blocks::RoutingExtensionsSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_block: Option<PrimaryBlockInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<BundleBlockInfo>,
 }
 
 /// Maximum payload size inspected for structured JSON or CBOR SenML detection (256 KiB).
@@ -951,24 +993,580 @@ pub async fn get_bundle_payload_location(
     payload_dir: &Path,
     bundle_key: &str,
 ) -> anyhow::Result<Option<BundlePayloadLocation>> {
-    let Some((_id_bytes, storage_name)) = lookup_bundle_storage_info(db_path, bundle_key)? else {
-        return Ok(None);
-    };
+    let db_path_owned = db_path.to_path_buf();
+    let bundle_key_owned = bundle_key.to_string();
+    let storage_info = tokio::task::spawn_blocking(move || {
+        lookup_bundle_storage_info(&db_path_owned, &bundle_key_owned)
+    })
+    .await??;
 
-    let Some(name) = storage_name else {
+    let Some((_id_bytes, Some(name))) = storage_info else {
         return Ok(None);
     };
 
     let payload_path = safe_payload_path(payload_dir, &name)?;
-    if !payload_path.exists() {
+    get_raw_bundle_payload_location(&payload_path).await
+}
+
+/// Fetches up to 64 KiB of raw payload bytes and its detected MIME type for a given bundle key.
+pub async fn get_bundle_payload(
+    db_path: &Path,
+    payload_dir: &Path,
+    bundle_key: &str,
+) -> anyhow::Result<Option<(Vec<u8>, &'static str)>> {
+    let Some(loc) = get_bundle_payload_location(db_path, payload_dir, bundle_key).await? else {
+        return Ok(None);
+    };
+
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(&loc.path).await?;
+    let to_read = (loc.length.min(65536)) as usize;
+    let mut buf = vec![0u8; to_read];
+    file.seek(std::io::SeekFrom::Start(loc.offset)).await?;
+    let n = file.read(&mut buf).await?;
+    buf.truncate(n);
+    Ok(Some((buf, loc.mime_type)))
+}
+
+/// Maximum payload bytes formatted into a block or payload hex dump (4 KiB).
+const MAX_BLOCK_HEX_BYTES: usize = 4 * 1024;
+
+fn format_crc_type(crc: hardy_bpv7::crc::CrcType) -> String {
+    match crc {
+        hardy_bpv7::crc::CrcType::None => "None".to_string(),
+        hardy_bpv7::crc::CrcType::CRC16_X25 => "CRC-16".to_string(),
+        hardy_bpv7::crc::CrcType::CRC32_CASTAGNOLI => "CRC-32C".to_string(),
+        hardy_bpv7::crc::CrcType::Unrecognised(code) => format!("CRC ({code})"),
+    }
+}
+
+fn format_bundle_flags(flags: &hardy_bpv7::bundle::Flags) -> Vec<String> {
+    let f = flags.clone().canonicalize();
+    let mut out = Vec::new();
+    if f.is_fragment {
+        out.push("is_fragment".to_string());
+    }
+    if f.is_admin_record {
+        out.push("is_admin_record".to_string());
+    }
+    if f.do_not_fragment {
+        out.push("do_not_fragment".to_string());
+    }
+    if f.app_ack_requested {
+        out.push("app_ack_requested".to_string());
+    }
+    if f.report_status_time {
+        out.push("report_status_time".to_string());
+    }
+    if f.receipt_report_requested {
+        out.push("receipt_report_requested".to_string());
+    }
+    if f.forward_report_requested {
+        out.push("forward_report_requested".to_string());
+    }
+    if f.delivery_report_requested {
+        out.push("delivery_report_requested".to_string());
+    }
+    if f.delete_report_requested {
+        out.push("delete_report_requested".to_string());
+    }
+    if f.unrecognised != 0 {
+        out.push(format!("unrecognised(0x{:x})", f.unrecognised));
+    }
+    out
+}
+
+fn format_block_flags(flags: &hardy_bpv7::block::Flags) -> Vec<String> {
+    let f = flags.clone().canonicalize();
+    let mut out = Vec::new();
+    if f.must_replicate {
+        out.push("must_replicate".to_string());
+    }
+    if f.report_on_failure {
+        out.push("report_on_failure".to_string());
+    }
+    if f.delete_bundle_on_failure {
+        out.push("delete_bundle_on_failure".to_string());
+    }
+    if f.delete_block_on_failure {
+        out.push("delete_block_on_failure".to_string());
+    }
+    if f.unrecognised != 0 {
+        out.push(format!("unrecognised(0x{:x})", f.unrecognised));
+    }
+    out
+}
+
+/// Extracts structured metadata from the BPv7 Primary Block (Block #0).
+#[must_use]
+pub fn extract_primary_block_info(bundle: &hardy_bpv7::bundle::Bundle) -> PrimaryBlockInfo {
+    let creation_timestamp_ms = bundle
+        .primary
+        .id
+        .timestamp
+        .creation_time()
+        .map_or(0, |t| t.millisecs());
+    let sequence_number = bundle.primary.id.timestamp.sequence_number();
+    let (fragment_offset, total_adu_length) = bundle
+        .primary
+        .id
+        .fragment_info
+        .as_ref()
+        .map_or((None, None), |f| (Some(f.offset), Some(f.total_adu_length)));
+
+    PrimaryBlockInfo {
+        version: 7,
+        flags: format_bundle_flags(&bundle.primary.flags),
+        crc_type: format_crc_type(bundle.primary.crc_type),
+        destination: bundle.primary.destination.to_string(),
+        source: bundle.primary.id.source.to_string(),
+        report_to: bundle.primary.report_to.to_string(),
+        creation_timestamp_ms,
+        sequence_number,
+        lifetime_ms: u64::try_from(bundle.primary.lifetime.as_millis()).unwrap_or(u64::MAX),
+        fragment_offset,
+        total_adu_length,
+    }
+}
+
+/// Extracts all canonical and extension blocks (excluding Block #0 primary) sorted by block number.
+#[must_use]
+pub fn extract_all_blocks(
+    bundle: &hardy_bpv7::bundle::Bundle,
+    raw_bundle: &[u8],
+    auth_status: &str,
+) -> Vec<BundleBlockInfo> {
+    let mut entries: Vec<(u64, &hardy_bpv7::block::Block)> = bundle
+        .blocks
+        .iter()
+        .filter(|(num, _)| **num != 0)
+        .map(|(num, blk)| (*num, blk))
+        .collect();
+    entries.sort_by_key(|(num, _)| *num);
+
+    entries
+        .into_iter()
+        .map(|(block_number, block)| {
+            let canonical_type = block.block_type.canonicalize();
+            let block_type_code = u64::from(canonical_type);
+            let payload_opt = block.payload(raw_bundle);
+            let data_size = payload_opt.map_or_else(
+                || usize::try_from(block.data.end.saturating_sub(block.data.start)).unwrap_or(0),
+                <[u8]>::len,
+            );
+
+            let (block_type_name, is_known, decoded) = match canonical_type {
+                hardy_bpv7::block::Type::Primary => ("Primary".to_string(), true, None),
+                hardy_bpv7::block::Type::Payload => (
+                    "Payload".to_string(),
+                    true,
+                    Some(serde_json::json!({ "size": data_size })),
+                ),
+                hardy_bpv7::block::Type::PreviousNode => {
+                    let dec = payload_opt.and_then(|p| {
+                        hardy_cbor::decode::parse::<hardy_bpv7::eid::Eid>(p)
+                            .ok()
+                            .map(|eid| serde_json::json!({ "previous_node_eid": eid.to_string() }))
+                    });
+                    ("Previous Node".to_string(), true, dec)
+                }
+                hardy_bpv7::block::Type::BundleAge => {
+                    let dec = payload_opt.and_then(|p| {
+                        hardy_cbor::decode::parse::<u64>(p)
+                            .ok()
+                            .map(|age_ms| serde_json::json!({ "age_ms": age_ms }))
+                    });
+                    ("Bundle Age".to_string(), true, dec)
+                }
+                hardy_bpv7::block::Type::HopCount => {
+                    let dec = payload_opt.and_then(|p| {
+                        <hardy_bpv7::hop_info::HopInfo as hardy_cbor::decode::FromCbor>::from_cbor(
+                            p,
+                        )
+                        .ok()
+                        .map(|(info, _, _)| {
+                            serde_json::json!({
+                                "count": info.count,
+                                "limit": info.limit.get()
+                            })
+                        })
+                    });
+                    ("Hop Count".to_string(), true, dec)
+                }
+                hardy_bpv7::block::Type::BlockIntegrity => (
+                    "BPSec BIB".to_string(),
+                    true,
+                    Some(serde_json::json!({ "auth_status": auth_status })),
+                ),
+                hardy_bpv7::block::Type::BlockSecurity => (
+                    "BPSec BCB".to_string(),
+                    true,
+                    Some(serde_json::json!({ "summary": "Encrypted block" })),
+                ),
+                hardy_bpv7::block::Type::Unrecognised(
+                    crate::mesh_blocks::BLOCK_TYPE_SPRAY_PERMIT,
+                ) => {
+                    let dec = payload_opt.and_then(|p| {
+                        crate::mesh_blocks::decode_spray_permit(p)
+                            .ok()
+                            .map(|permit| serde_json::json!({ "spray_permit": permit }))
+                    });
+                    ("Spray Permit".to_string(), true, dec)
+                }
+                hardy_bpv7::block::Type::Unrecognised(
+                    crate::mesh_blocks::BLOCK_TYPE_MESH_ROUTING,
+                ) => {
+                    let dec = payload_opt.and_then(|p| {
+                        crate::mesh_blocks::MeshRoutingData::decode_cbor(p)
+                            .ok()
+                            .map(|mesh| serde_json::json!(mesh))
+                    });
+                    ("Mesh Routing / APRS".to_string(), true, dec)
+                }
+                hardy_bpv7::block::Type::Unrecognised(
+                    crate::mesh_blocks::DEFAULT_BLOCK_TYPE_TREB,
+                ) => {
+                    let dec = payload_opt.and_then(|p| {
+                        crate::mesh_blocks::TrebData::decode_cbor(p)
+                            .ok()
+                            .map(|treb| serde_json::json!(treb))
+                    });
+                    ("TREB (Traceroute)".to_string(), true, dec)
+                }
+                hardy_bpv7::block::Type::Unrecognised(_) => ("Unknown".to_string(), false, None),
+            };
+
+            let (hex_dump, hex_dump_truncated) =
+                if canonical_type != hardy_bpv7::block::Type::Payload {
+                    if let Some(p) = payload_opt {
+                        if p.is_empty() {
+                            (None, false)
+                        } else {
+                            let truncated = p.len() > MAX_BLOCK_HEX_BYTES;
+                            let slice = &p[..p.len().min(MAX_BLOCK_HEX_BYTES)];
+                            (Some(format_hex_dump(slice)), truncated)
+                        }
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                };
+
+            BundleBlockInfo {
+                block_number,
+                block_type_code,
+                block_type_name,
+                is_known,
+                crc_type: format_crc_type(block.crc_type),
+                flags: format_block_flags(&block.flags),
+                data_size,
+                decoded,
+                hex_dump,
+                hex_dump_truncated,
+            }
+        })
+        .collect()
+}
+
+/// Decodes up to `max_bytes` of UTF-8 text without failing when `max_bytes` cuts
+/// through a multi-byte UTF-8 character boundary.
+fn truncate_utf8_preview(bytes: &[u8], max_bytes: usize) -> Option<String> {
+    let end = bytes.len().min(max_bytes);
+    let slice = &bytes[..end];
+    match std::str::from_utf8(slice) {
+        Ok(s) => Some(s.to_string()),
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if err.error_len().is_none() && valid_up_to > 0 {
+                std::str::from_utf8(&slice[..valid_up_to])
+                    .ok()
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Retrieves detailed bundle metadata, MIME type, and formatted preview.
+pub async fn get_bundle_detail(
+    db_path: &Path,
+    payload_dir: &Path,
+    bundle_key: &str,
+    keystore: Option<&crate::security::DirectionalKeyStore>,
+) -> anyhow::Result<Option<BundleDetail>> {
+    if !tokio::fs::try_exists(db_path).await.unwrap_or(false) {
         return Ok(None);
     }
 
-    let file_metadata = tokio::fs::metadata(&payload_path).await?;
-    let file_len = file_metadata.len();
+    let summaries = list_bundles_from_db(db_path, Some(payload_dir), keystore)?;
+    let Some(summary) = summaries.into_iter().find(|s| s.id == bundle_key) else {
+        return Ok(None);
+    };
+
+    let db_path_owned = db_path.to_path_buf();
+    let bundle_key_owned = bundle_key.to_string();
+    let storage_name = tokio::task::spawn_blocking(move || {
+        lookup_bundle_storage_info(&db_path_owned, &bundle_key_owned)
+    })
+    .await??
+    .and_then(|(_, name)| name);
+
+    let (routing_extensions, primary_block, blocks) =
+        extract_bundle_structure(payload_dir, storage_name.as_deref(), &summary.auth_status).await;
+
+    let (payload_bytes, _) =
+        if let Some((bytes, mime)) = get_bundle_payload(db_path, payload_dir, bundle_key).await? {
+            (bytes, mime)
+        } else {
+            (Vec::new(), "text/plain")
+        };
+
+    let (mime_type, is_binary) = if summary.status == "Completed" {
+        ("text/plain", false)
+    } else {
+        infer_mime_type(&payload_bytes)
+    };
+
+    let payload_preview = if summary.status == "Completed" {
+        Some(
+            "[Payload released: bundle forwarding or local delivery completed successfully]"
+                .to_string(),
+        )
+    } else if !is_binary {
+        const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+        truncate_utf8_preview(&payload_bytes, MAX_PREVIEW_BYTES)
+    } else {
+        None
+    };
+
+    let (hex_dump, hex_dump_truncated) =
+        if summary.status != "Completed" && !payload_bytes.is_empty() {
+            let truncated = payload_bytes.len() > MAX_BLOCK_HEX_BYTES;
+            let hex_slice = &payload_bytes[..payload_bytes.len().min(MAX_BLOCK_HEX_BYTES)];
+            (Some(format_hex_dump(hex_slice)), truncated)
+        } else {
+            (None, false)
+        };
+
+    Ok(Some(BundleDetail {
+        id: summary.id,
+        source: summary.source,
+        destination: summary.destination,
+        creation_time: summary.creation_time,
+        created_at: summary.created_at,
+        lifetime_secs: summary.lifetime_secs,
+        size: summary.size,
+        status: summary.status,
+        mime_type: mime_type.to_string(),
+        is_binary,
+        payload_size: payload_bytes.len(),
+        storage_name,
+        payload_preview,
+        hex_dump,
+        hex_dump_truncated,
+        auth_status: summary.auth_status,
+        routing_extensions,
+        primary_block,
+        blocks,
+    }))
+}
+
+async fn extract_bundle_structure(
+    payload_dir: &Path,
+    storage_name: Option<&str>,
+    auth_status: &str,
+) -> (
+    Option<crate::mesh_blocks::RoutingExtensionsSummary>,
+    Option<PrimaryBlockInfo>,
+    Vec<BundleBlockInfo>,
+) {
+    let Some(name) = storage_name else {
+        return (None, None, Vec::new());
+    };
+    let Ok(payload_path) = safe_payload_path(payload_dir, name) else {
+        return (None, None, Vec::new());
+    };
+    let auth_status_owned = auth_status.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let Ok(meta) = std::fs::metadata(&payload_path) else {
+            return (None, None, Vec::new());
+        };
+        let file_len = meta.len();
+        if file_len == 0 {
+            return (None, None, Vec::new());
+        }
+
+        let raw_opt = match read_file_bounded(&payload_path, MAX_BIB_VERIFY_BUNDLE_BYTES) {
+            BoundedRead::Loaded(bytes) => Some(bytes::Bytes::from(bytes)),
+            BoundedRead::Skipped => {
+                use std::io::Read;
+                let Ok(mut file) = std::fs::File::open(&payload_path) else {
+                    return (None, None, Vec::new());
+                };
+                let to_read = (file_len.min(256 * 1024)) as usize;
+                let mut buf = vec![0u8; to_read];
+                if file.read_exact(&mut buf).is_err() {
+                    return (None, None, Vec::new());
+                }
+                Some(bytes::Bytes::from(buf))
+            }
+            BoundedRead::IoError(_) => None,
+        };
+
+        let Some(raw) = raw_opt else {
+            return (None, None, Vec::new());
+        };
+
+        let mut parser = hardy_bpv7::parse::BundleParser::default();
+        let parsed = match parser.push(raw) {
+            Ok(hardy_bpv7::parse::ParserProgress::Ready(b)) => match parser.finish(b) {
+                Ok(p) => p,
+                Err(_) => return (None, None, Vec::new()),
+            },
+            Ok(hardy_bpv7::parse::ParserProgress::Partial { consumed, .. }) => {
+                match parser.finish(consumed) {
+                    Ok(p) => p,
+                    Err(_) => return (None, None, Vec::new()),
+                }
+            }
+            _ => return (None, None, Vec::new()),
+        };
+
+        let summary = crate::mesh_blocks::extract_routing_extensions(&parsed.bundle, &parsed.data);
+        let routing_extensions = if summary.is_empty() {
+            None
+        } else {
+            Some(summary)
+        };
+        let primary_block = Some(extract_primary_block_info(&parsed.bundle));
+        let blocks = extract_all_blocks(&parsed.bundle, &parsed.data, &auth_status_owned);
+        (routing_extensions, primary_block, blocks)
+    })
+    .await
+    .unwrap_or((None, None, Vec::new()))
+}
+
+/// Inspects a complete raw BPv7 bundle file on disk (e.g. from `retained_bundles`)
+/// and produces the exact same [`BundleDetail`] representation as [`get_bundle_detail`].
+pub async fn inspect_raw_bundle_file(
+    path: &Path,
+    bundle_key: &str,
+    status: &str,
+    keystore: Option<&crate::security::DirectionalKeyStore>,
+) -> anyhow::Result<Option<BundleDetail>> {
+    let path_owned = path.to_path_buf();
+    let parsed_opt = tokio::task::spawn_blocking(move || {
+        let raw_bytes = match read_file_bounded(&path_owned, MAX_BIB_VERIFY_BUNDLE_BYTES) {
+            BoundedRead::Loaded(b) => b,
+            BoundedRead::Skipped | BoundedRead::IoError(_) => return None,
+        };
+        hardy_bpv7::parse::parse(bytes::Bytes::from(raw_bytes)).ok()
+    })
+    .await?;
+
+    let Some(parsed) = parsed_opt else {
+        return Ok(None);
+    };
+
+    let bundle = &parsed.bundle;
+    let auth_status = if let Some(ks) = keystore {
+        if ks.get_policy() == crate::security::VerifyPolicy::Ignore {
+            "unsigned".to_string()
+        } else {
+            crate::security::verify_parsed_bundle(&parsed, ks)
+                .as_str()
+                .to_string()
+        }
+    } else {
+        "unsigned".to_string()
+    };
+
+    let payload_slice = bundle
+        .blocks
+        .get(&1)
+        .and_then(|block| block.payload(&parsed.data))
+        .unwrap_or(&[]);
+
+    let (mime_type, is_binary) = infer_mime_type(payload_slice);
+    let payload_preview = if !is_binary {
+        const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+        truncate_utf8_preview(payload_slice, MAX_PREVIEW_BYTES)
+    } else {
+        None
+    };
+
+    let (hex_dump, hex_dump_truncated) = if !payload_slice.is_empty() {
+        let truncated = payload_slice.len() > MAX_BLOCK_HEX_BYTES;
+        let hex_slice = &payload_slice[..payload_slice.len().min(MAX_BLOCK_HEX_BYTES)];
+        (Some(format_hex_dump(hex_slice)), truncated)
+    } else {
+        (None, false)
+    };
+
+    let creation_time = bundle
+        .primary
+        .id
+        .timestamp
+        .creation_time()
+        .map_or(0, |t| t.millisecs());
+    let created_at = bundle
+        .primary
+        .id
+        .timestamp
+        .as_datetime()
+        .map(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| dt.to_string())
+        })
+        .unwrap_or_else(|| "Clockless".to_string());
+
+    let summary = crate::mesh_blocks::extract_routing_extensions(bundle, &parsed.data);
+    let routing_extensions = if summary.is_empty() {
+        None
+    } else {
+        Some(summary)
+    };
+    let primary_block = Some(extract_primary_block_info(bundle));
+    let blocks = extract_all_blocks(bundle, &parsed.data, &auth_status);
+
+    Ok(Some(BundleDetail {
+        id: bundle_key.to_string(),
+        source: bundle.primary.id.source.to_string(),
+        destination: bundle.primary.destination.to_string(),
+        creation_time,
+        created_at,
+        lifetime_secs: bundle.primary.lifetime.as_secs(),
+        size: parsed.data.len(),
+        status: status.to_string(),
+        mime_type: mime_type.to_string(),
+        is_binary,
+        payload_size: payload_slice.len(),
+        storage_name: None,
+        payload_preview,
+        hex_dump,
+        hex_dump_truncated,
+        auth_status,
+        routing_extensions,
+        primary_block,
+        blocks,
+    }))
+}
+
+/// Locates the payload byte slice inside a complete raw BPv7 bundle file on disk.
+pub async fn get_raw_bundle_payload_location(
+    path: &Path,
+) -> anyhow::Result<Option<BundlePayloadLocation>> {
+    if !tokio::fs::try_exists(path).await.unwrap_or(false) {
+        return Ok(None);
+    }
+    let meta = tokio::fs::metadata(path).await?;
+    let file_len = meta.len();
     if file_len == 0 {
         return Ok(Some(BundlePayloadLocation {
-            path: payload_path,
+            path: path.to_path_buf(),
             offset: 0,
             length: 0,
             mime_type: "application/octet-stream",
@@ -976,9 +1574,7 @@ pub async fn get_bundle_payload_location(
     }
 
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut file = tokio::fs::File::open(&payload_path).await?;
-
-    // Read up to 64 KiB header prefix to parse bundle structure with O(1) memory
+    let mut file = tokio::fs::File::open(path).await?;
     let to_read = (file_len.min(65536)) as usize;
     let mut header_buf = vec![0u8; to_read];
     file.read_exact(&mut header_buf).await?;
@@ -1002,7 +1598,6 @@ pub async fn get_bundle_payload_location(
         (0, file_len)
     };
 
-    // Sample up to 512 bytes of the payload body to infer MIME type
     let mut sample_buf = [0u8; 512];
     let sample_len = (length.min(512)) as usize;
     let sample_n = if sample_len > 0 {
@@ -1016,144 +1611,12 @@ pub async fn get_bundle_payload_location(
     };
 
     let (mime, _) = infer_mime_type(&sample_buf[..sample_n]);
-
     Ok(Some(BundlePayloadLocation {
-        path: payload_path,
+        path: path.to_path_buf(),
         offset,
         length,
         mime_type: mime,
     }))
-}
-
-/// Fetches up to 64 KiB of raw payload bytes and its detected MIME type for a given bundle key.
-pub async fn get_bundle_payload(
-    db_path: &Path,
-    payload_dir: &Path,
-    bundle_key: &str,
-) -> anyhow::Result<Option<(Vec<u8>, &'static str)>> {
-    let Some(loc) = get_bundle_payload_location(db_path, payload_dir, bundle_key).await? else {
-        return Ok(None);
-    };
-
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let mut file = tokio::fs::File::open(&loc.path).await?;
-    let to_read = (loc.length.min(65536)) as usize;
-    let mut buf = vec![0u8; to_read];
-    file.seek(std::io::SeekFrom::Start(loc.offset)).await?;
-    let n = file.read(&mut buf).await?;
-    buf.truncate(n);
-    Ok(Some((buf, loc.mime_type)))
-}
-
-/// Retrieves detailed bundle metadata, MIME type, and formatted preview.
-pub async fn get_bundle_detail(
-    db_path: &Path,
-    payload_dir: &Path,
-    bundle_key: &str,
-    keystore: Option<&crate::security::DirectionalKeyStore>,
-) -> anyhow::Result<Option<BundleDetail>> {
-    if !db_path.exists() {
-        return Ok(None);
-    }
-
-    let summaries = list_bundles_from_db(db_path, Some(payload_dir), keystore)?;
-    let Some(summary) = summaries.into_iter().find(|s| s.id == bundle_key) else {
-        return Ok(None);
-    };
-
-    let storage_name = lookup_bundle_storage_info(db_path, bundle_key)?.and_then(|(_, name)| name);
-
-    let routing_extensions =
-        extract_bundle_routing_extensions(payload_dir, storage_name.as_deref()).await;
-
-    let (payload_bytes, _) =
-        if let Some((bytes, mime)) = get_bundle_payload(db_path, payload_dir, bundle_key).await? {
-            (bytes, mime)
-        } else {
-            (Vec::new(), "text/plain")
-        };
-
-    let (mime_type, is_binary) = if summary.status == "Completed" {
-        ("text/plain", false)
-    } else {
-        infer_mime_type(&payload_bytes)
-    };
-
-    let payload_preview = if summary.status == "Completed" {
-        Some(
-            "[Payload released: bundle forwarding or local delivery completed successfully]"
-                .to_string(),
-        )
-    } else if !is_binary {
-        const MAX_PREVIEW_BYTES: usize = 16 * 1024;
-        let preview_slice = &payload_bytes[..payload_bytes.len().min(MAX_PREVIEW_BYTES)];
-        String::from_utf8(preview_slice.to_vec()).ok()
-    } else {
-        None
-    };
-
-    let hex_dump = if is_binary && !payload_bytes.is_empty() {
-        const MAX_HEX_BYTES: usize = 4 * 1024;
-        let hex_slice = &payload_bytes[..payload_bytes.len().min(MAX_HEX_BYTES)];
-        Some(format_hex_dump(hex_slice))
-    } else {
-        None
-    };
-
-    Ok(Some(BundleDetail {
-        id: summary.id,
-        source: summary.source,
-        destination: summary.destination,
-        creation_time: summary.creation_time,
-        created_at: summary.created_at,
-        lifetime_secs: summary.lifetime_secs,
-        size: summary.size,
-        status: summary.status,
-        mime_type: mime_type.to_string(),
-        is_binary,
-        payload_size: payload_bytes.len(),
-        storage_name,
-        payload_preview,
-        hex_dump,
-        auth_status: summary.auth_status,
-        routing_extensions,
-    }))
-}
-
-async fn extract_bundle_routing_extensions(
-    payload_dir: &Path,
-    storage_name: Option<&str>,
-) -> Option<crate::mesh_blocks::RoutingExtensionsSummary> {
-    let name = storage_name?;
-    let payload_path = safe_payload_path(payload_dir, name).ok()?;
-    let meta = tokio::fs::metadata(&payload_path).await.ok()?;
-    let file_len = meta.len();
-    if file_len == 0 {
-        return None;
-    }
-
-    use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(&payload_path).await.ok()?;
-    let to_read = (file_len.min(256 * 1024)) as usize;
-    let mut buf = vec![0u8; to_read];
-    file.read_exact(&mut buf).await.ok()?;
-
-    let raw = bytes::Bytes::from(buf);
-    let mut parser = hardy_bpv7::parse::BundleParser::default();
-    let parsed = match parser.push(raw.clone()) {
-        Ok(hardy_bpv7::parse::ParserProgress::Ready(b)) => parser.finish(b).ok()?,
-        Ok(hardy_bpv7::parse::ParserProgress::Partial { consumed, .. }) => {
-            parser.finish(consumed).ok()?
-        }
-        _ => return None,
-    };
-
-    let summary = crate::mesh_blocks::extract_routing_extensions(&parsed.bundle, &parsed.data);
-    if summary.is_empty() {
-        None
-    } else {
-        Some(summary)
-    }
 }
 
 /// Deletes a bundle and its payload file from storage.
@@ -1984,5 +2447,165 @@ mod tests {
         assert!(no_dir_summaries.iter().all(|s| s.auth_status == "unsigned"));
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_extract_all_blocks_treb_and_unknown_hex_and_raw_inspect() -> anyhow::Result<()> {
+        use hardy_bpv7::block;
+        use hardy_bpv7::builder::Builder;
+        use hardy_bpv7::creation_timestamp::CreationTimestamp;
+        use hardy_bpv7::eid::Eid;
+        use hardy_bpv7::hop_info::HopInfo;
+        use std::num::NonZeroU8;
+
+        let src: Eid = "dtn://alpha/chat".parse()?;
+        let dst: Eid = "dtn://bravo/chat".parse()?;
+        let prev_node: Eid = "dtn://relay1/".parse()?;
+
+        let treb = crate::mesh_blocks::TrebData {
+            hops: vec![
+                crate::mesh_blocks::TrebHopEntry {
+                    node_eid: "dtn://alpha/".to_string(),
+                    arrival_time_ms: Some(1_700_000_000_000),
+                    departure_time_ms: Some(1_700_000_000_120),
+                    cla_info: Some("tcpclv4".to_string()),
+                },
+                crate::mesh_blocks::TrebHopEntry {
+                    node_eid: "dtn://relay1/".to_string(),
+                    arrival_time_ms: Some(1_700_000_001_000),
+                    departure_time_ms: Some(1_700_000_001_450),
+                    cla_info: Some("hqfbp".to_string()),
+                },
+            ],
+        };
+        let treb_cbor = treb.encode_cbor()?;
+
+        // Unknown block type 242 with payload > 4096 bytes to verify truncation flag
+        let unknown_payload = vec![0xABu8; 4200];
+
+        let mut builder = Builder::new(src, dst)
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .with_payload(b"hello full inspector".to_vec().into())
+            .with_hop_count(&HopInfo {
+                limit: NonZeroU8::new(10).unwrap(),
+                count: 2,
+            });
+
+        builder = builder
+            .add_extension_block(block::Type::PreviousNode)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .build(hardy_cbor::encode::emit(&prev_node).0.into());
+
+        builder = builder
+            .add_extension_block(block::Type::Unrecognised(
+                crate::mesh_blocks::DEFAULT_BLOCK_TYPE_TREB,
+            ))
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_flags(block::Flags {
+                must_replicate: true,
+                ..Default::default()
+            })
+            .build(treb_cbor.into_vec().into());
+
+        builder = builder
+            .add_extension_block(block::Type::Unrecognised(242))
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_flags(block::Flags {
+                report_on_failure: true,
+                ..Default::default()
+            })
+            .build(unknown_payload.into());
+
+        let (bundle, raw_bytes) = builder
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow::anyhow!("build test bundle: {e}"))?;
+
+        let temp_dir = tempfile::tempdir()?;
+        let raw_path = temp_dir.path().join("test.cbor");
+        std::fs::write(&raw_path, &raw_bytes)?;
+
+        let detail =
+            inspect_raw_bundle_file(&raw_path, &bundle.primary.id.to_key(), "Delivered", None)
+                .await?
+                .expect("raw bundle detail should succeed");
+
+        assert_eq!(detail.status, "Delivered");
+        assert_eq!(
+            detail.payload_preview.as_deref(),
+            Some("hello full inspector")
+        );
+        assert!(detail.hex_dump.is_some());
+        assert!(!detail.hex_dump_truncated);
+
+        let primary = detail.primary_block.expect("primary_block present");
+        assert_eq!(primary.version, 7);
+        assert_eq!(primary.source, "dtn://alpha/chat");
+        assert_eq!(primary.destination, "dtn://bravo/chat");
+
+        // Verify all blocks are present and sorted by block_number
+        let block_nums: Vec<u64> = detail.blocks.iter().map(|b| b.block_number).collect();
+        let mut sorted_nums = block_nums.clone();
+        sorted_nums.sort();
+        assert_eq!(block_nums, sorted_nums);
+
+        // Previous Node (Type 6)
+        let prev_blk = detail
+            .blocks
+            .iter()
+            .find(|b| b.block_type_code == 6)
+            .expect("Previous Node block");
+        assert!(prev_blk.is_known);
+        assert_eq!(
+            prev_blk
+                .decoded
+                .as_ref()
+                .and_then(|d| d["previous_node_eid"].as_str()),
+            Some("dtn://relay1/")
+        );
+
+        // TREB (Type 201)
+        let treb_blk = detail
+            .blocks
+            .iter()
+            .find(|b| b.block_type_code == 201)
+            .expect("TREB block");
+        assert!(treb_blk.is_known);
+        assert!(treb_blk.flags.contains(&"must_replicate".to_string()));
+        let ext_treb = detail
+            .routing_extensions
+            .as_ref()
+            .and_then(|r| r.treb.as_ref())
+            .expect("TREB summary");
+        assert_eq!(ext_treb.hops.len(), 2);
+        assert_eq!(ext_treb.hops[0].cla_info.as_deref(), Some("tcpclv4"));
+        assert_eq!(ext_treb.hops[1].node_eid, "dtn://relay1/");
+
+        // Unknown block (Type 242) with truncated hex dump
+        let unk_blk = detail
+            .blocks
+            .iter()
+            .find(|b| b.block_type_code == 242)
+            .expect("Unknown block 242");
+        assert!(!unk_blk.is_known);
+        assert_eq!(unk_blk.block_type_name, "Unknown");
+        assert_eq!(unk_blk.data_size, 4200);
+        assert!(unk_blk.hex_dump.is_some());
+        assert!(unk_blk.hex_dump_truncated);
+        assert!(unk_blk.flags.contains(&"report_on_failure".to_string()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_truncate_utf8_preview_multibyte_boundary() {
+        // "é" is 2 bytes (0xC3 0xA9), "🚀" is 4 bytes (0xF0 0x9F 0x9A 0x80)
+        let s = "abcé🚀def";
+        let bytes = s.as_bytes();
+        // Cutting inside "é" (at index 4) must walk back to "abc"
+        assert_eq!(truncate_utf8_preview(bytes, 4).as_deref(), Some("abc"));
+        // Cutting inside "🚀" (at index 7) must walk back to "abcé"
+        assert_eq!(truncate_utf8_preview(bytes, 7).as_deref(), Some("abcé"));
+        // Exact boundary returns full prefix
+        assert_eq!(truncate_utf8_preview(bytes, 9).as_deref(), Some("abcé🚀"));
     }
 }
