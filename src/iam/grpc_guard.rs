@@ -388,37 +388,43 @@ fn resolve_grpc_user(
     static_tokens: &[GrpcTokenEntry],
     internal_storage: Option<&InternalStorage>,
 ) -> UserInput {
-    if let Some(raw_token) = extract_bearer_token(req) {
-        if let Some(entry) = verify_static_token(static_tokens, &raw_token) {
-            let role = InternalStorage::normalize_iam_role(&entry.role)
-                .unwrap_or("Operator")
-                .to_string();
-            return UserInput {
-                authenticated: true,
-                username: entry.name.clone(),
-                roles: vec![role],
-                auth_method: if is_uds {
-                    "uds+token".to_string()
-                } else {
-                    "token".to_string()
-                },
-            };
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        if let Some(raw_token) = extract_bearer_token(req) {
+            if let Some(entry) = verify_static_token(static_tokens, &raw_token) {
+                let role = InternalStorage::normalize_iam_role(&entry.role)
+                    .unwrap_or("Operator")
+                    .to_string();
+                return UserInput {
+                    authenticated: true,
+                    username: entry.name.clone(),
+                    roles: vec![role],
+                    auth_method: if is_uds {
+                        "uds+token".to_string()
+                    } else {
+                        "token".to_string()
+                    },
+                };
+            }
+
+            if let Some(storage) = internal_storage
+                && let Ok(Some(record)) = storage.verify_iam_api_token(&raw_token)
+            {
+                return UserInput {
+                    authenticated: true,
+                    username: record.name,
+                    roles: vec![record.role],
+                    auth_method: if is_uds {
+                        "uds+token".to_string()
+                    } else {
+                        "token".to_string()
+                    },
+                };
+            }
         }
 
-        if let Some(storage) = internal_storage
-            && let Ok(Some(record)) = storage.verify_iam_api_token(&raw_token)
-        {
-            return UserInput {
-                authenticated: true,
-                username: record.name,
-                roles: vec![record.role],
-                auth_method: if is_uds {
-                    "uds+token".to_string()
-                } else {
-                    "token".to_string()
-                },
-            };
-        }
+        // Fail closed when an explicit Authorization header is supplied and fails verification;
+        // never fall back to implicit local-UDS Admin privileges.
+        return UserInput::default();
     }
 
     if is_uds {
@@ -2761,6 +2767,108 @@ mod tests {
         assert!(
             bypass_res.is_err(),
             "Direct unauthenticated registration on bound_internal must be rejected after failed gateway /cla.Cla/Register, got: {bypass_res:?}"
+        );
+
+        cancel.cancel();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_uds_rejects_invalid_or_revoked_bearer_token_with_unauthenticated()
+    -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let sock_path = temp_dir.path().join("dtnpm-uds-auth.sock");
+
+        let mock_bpa = Arc::new(crate::mock_bpa::MockBpa::new("dtn://uds-failclosed/"));
+        let grpc_cfg = hardy_proto::server::Config {
+            address: "127.0.0.1:0".parse()?,
+            services: vec!["cla".to_string()],
+        };
+        let grpc_server = hardy_proto::server::GrpcServer::new(&grpc_cfg, mock_bpa)
+            .map_err(|e| anyhow::anyhow!("GrpcServer::new failed: {e}"))?;
+        let bound_internal = grpc_server.local_addr();
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+        let _server_handle = tokio::spawn(async move {
+            let _ = grpc_server.serve(cancel_srv).await;
+        });
+
+        let storage = InternalStorage::new_in_memory()?;
+        let (revoked_tok, tok_rec) = storage.create_iam_api_token("revoked-op", "Operator")?;
+        assert!(storage.revoke_iam_api_token(&tok_rec.id)?);
+
+        let policy = Arc::new(PolicyEngine::load(None)?);
+        let auth_cfg = GrpcAuthConfig {
+            enabled: false,
+            allow_unauthenticated_non_loopback: false,
+            socket_path: Some(sock_path.clone()),
+            socket_group: None,
+            socket_mode: "0600".to_string(),
+            tokens: vec![GrpcTokenEntry {
+                name: "valid-op".to_string(),
+                token: "valid-op-tok".to_string(),
+                role: "Operator".to_string(),
+            }],
+        };
+
+        GrpcSecurityGateway::start(
+            "127.0.0.1:0".parse()?,
+            bound_internal,
+            auth_cfg,
+            Some("UDS".to_string()),
+            policy,
+            Some(storage),
+            cancel.clone(),
+        )
+        .await?;
+
+        let uds = UnixStream::connect(&sock_path).await?;
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake::<_, Empty<Bytes>>(TokioIo::new(uds))
+            .await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let invalid_auth_headers = [
+            "Bearer invalid-or-revoked-token".to_string(),
+            format!("Bearer {revoked_tok}"),
+            "Bearer ".to_string(),
+            "Basic dXNlcjpwYXNz".to_string(),
+        ];
+
+        for auth_val in invalid_auth_headers {
+            let req = Request::builder()
+                .method("POST")
+                .uri("http://localhost/cla.Cla/Register")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header(header::AUTHORIZATION, &auth_val)
+                .body(Empty::<Bytes>::new())?;
+            let resp = sender.send_request(req).await?;
+            let grpc_status = resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                grpc_status,
+                Some("16"),
+                "UDS request with invalid Authorization '{auth_val}' must fail closed with grpc-status 16, got headers: {:?}",
+                resp.headers()
+            );
+        }
+
+        // Control check: UDS request without Authorization header still authenticates as local UDS Admin.
+        let req_no_auth = Request::builder()
+            .method("POST")
+            .uri("http://localhost/cla.Cla/Register")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(Empty::<Bytes>::new())?;
+        let resp_no_auth = sender.send_request(req_no_auth).await?;
+        assert_eq!(resp_no_auth.status(), StatusCode::OK);
+        assert!(
+            resp_no_auth.headers().get("grpc-status").is_none(),
+            "UDS request without Authorization header should be forwarded as local UDS Admin"
         );
 
         cancel.cancel();
