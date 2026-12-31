@@ -48,6 +48,7 @@ rand = "0.8"
 regex = "1"
 regorus = { version = "0.15", default-features = false, features = ["arc", "std", "base64", "glob", "hex", "net", "regex", "time", "rvm"] }
 rusqlite = { version = "0.43", features = ["array", "bundled", "time"] }
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -65,3 +66,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 yaml_serde = "0.10"
 zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

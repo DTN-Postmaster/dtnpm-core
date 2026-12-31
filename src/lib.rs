@@ -7,6 +7,7 @@
 pub mod atlas;
 pub mod backoff;
 pub mod basket;
+pub mod bounded;
 pub mod bpa_client;
 pub mod bundle_inspector;
 pub mod cat_rigctld;
@@ -27,6 +28,7 @@ pub mod mesh_blocks;
 pub mod mock_bpa;
 pub mod pacing;
 pub mod routing;
+pub mod secure_fs;
 pub mod security;
 pub mod service_tracker;
 
@@ -47,6 +49,7 @@ pub use log_buffer::{LogBuffer, LogBufferLayer, LogEntry};
 pub use mock_bpa::{CapturedBundle, MockBpa};
 pub use pacing::LeakyBucket;
 pub use routing::RouteManager;
+pub use secrecy::{ExposeSecret, SecretBox, SecretString};
 pub use service_tracker::{ServiceEvent, ServiceInfo, ServiceTracker};
 
 use hardy_bpa::async_trait;
