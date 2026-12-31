@@ -110,6 +110,7 @@ pub struct FileBundleRecord {
     /// Payload size in bytes
     pub size: u64,
     /// Absolute path to the raw payload file on disk
+    #[serde(skip_serializing, default)]
     pub payload_path: String,
     /// Detected MIME type (e.g. "text/markdown", "image/png", "application/octet-stream")
     pub mime_type: String,
@@ -3858,6 +3859,44 @@ mod tests {
                 .is_some(),
             "upsert_iam_user must not invalidate sessions belonging to other users"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_bundle_record_json_omits_payload_path() -> anyhow::Result<()> {
+        let rec = FileBundleRecord {
+            id: "dtn://f4jxq/files@12345.0".to_string(),
+            source_eid: "dtn://f4jxq/files".to_string(),
+            destination_eid: "dtn://stata/files".to_string(),
+            creation_timestamp: 1_700_000_000_000,
+            lifetime_secs: 3600,
+            expiry_timestamp: 1_700_003_600_000,
+            size: 1024,
+            payload_path: "/var/lib/dtnpm/internal_services/files/internal_blob.bin".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            is_sticky: false,
+            is_read: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            auth_status: "valid".to_string(),
+            delivery_status: None,
+            delivery_reason: None,
+            delivery_updated_at: None,
+        };
+
+        let val = serde_json::to_value(&rec)?;
+        assert!(
+            val.get("payload_path").is_none(),
+            "FileBundleRecord JSON must omit server-local payload_path, got: {val}"
+        );
+        let json_str = serde_json::to_string(&rec)?;
+        assert!(!json_str.contains("payload_path"));
+        assert!(!json_str.contains("internal_blob.bin"));
+
+        // Deserializing JSON without payload_path must still succeed with default empty string.
+        let roundtrip: FileBundleRecord = serde_json::from_str(&json_str)?;
+        assert_eq!(roundtrip.id, rec.id);
+        assert!(roundtrip.payload_path.is_empty());
 
         Ok(())
     }

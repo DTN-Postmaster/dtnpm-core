@@ -17,6 +17,9 @@ pub mod coap_status {
 /// This prevents malicious deeply nested inputs from causing stack overflow during deserialization.
 const CBOR_SKIP_DEPTH_LIMIT: usize = 10;
 
+/// Maximum number of items permitted in a decoded [`BasketRequest`] or [`BasketResponse`].
+pub const MAX_BASKET_ITEMS: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestItem {
     pub op: u64, // default 0 (0=GET, 1=CHECK, 2=SEARCH, 3=CANCEL, 4=LIST)
@@ -318,6 +321,9 @@ impl FromCbor for BasketRequest {
                         m.parse_value(|val, _, _| match val {
                             Value::Array(arr) => {
                                 while !arr.at_end()? {
+                                    if items.len() >= MAX_BASKET_ITEMS {
+                                        return Err(decode::Error::TooBig);
+                                    }
                                     let item = arr.parse::<RequestItem>()?;
                                     items.push(item);
                                 }
@@ -686,6 +692,9 @@ impl FromCbor for BasketResponse {
                         m.parse_value(|val, _, _| match val {
                             Value::Array(arr) => {
                                 while !arr.at_end()? {
+                                    if items.len() >= MAX_BASKET_ITEMS {
+                                        return Err(decode::Error::TooBig);
+                                    }
                                     let item = arr.parse::<ItemResponse>()?;
                                     items.push(item);
                                 }
@@ -714,5 +723,53 @@ impl FromCbor for BasketResponse {
             ))
         })
         .map(|((v, s), len)| (v, s, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(idx: usize) -> RequestItem {
+        RequestItem {
+            op: 0,
+            uri: format!("dtn://node/item-{idx}"),
+            max_size: None,
+            accepted_formats: None,
+            have_hashes: None,
+            if_modified_since: None,
+            lifetime_override: None,
+        }
+    }
+
+    #[test]
+    fn test_basket_request_from_cbor_rejects_excessive_items() {
+        let valid_req = BasketRequest {
+            experiment_tag: None,
+            version: 1,
+            req_id: "req-ok".to_string(),
+            reply_to: None,
+            default_lifetime: None,
+            items: (0..MAX_BASKET_ITEMS).map(sample_item).collect(),
+        };
+        let valid_cbor = encode::emit(&valid_req).0;
+        let (decoded, _, _) =
+            BasketRequest::from_cbor(&valid_cbor).expect("MAX_BASKET_ITEMS items should decode");
+        assert_eq!(decoded.items.len(), MAX_BASKET_ITEMS);
+
+        let oversized_req = BasketRequest {
+            experiment_tag: None,
+            version: 1,
+            req_id: "req-too-many".to_string(),
+            reply_to: None,
+            default_lifetime: None,
+            items: (0..=MAX_BASKET_ITEMS).map(sample_item).collect(),
+        };
+        let oversized_cbor = encode::emit(&oversized_req).0;
+        let err = BasketRequest::from_cbor(&oversized_cbor);
+        assert!(
+            matches!(err, Err(decode::Error::TooBig)),
+            "BasketRequest::from_cbor must reject requests with > MAX_BASKET_ITEMS items, got: {err:?}"
+        );
     }
 }
