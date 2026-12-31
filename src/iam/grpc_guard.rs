@@ -21,7 +21,7 @@ use hardy_bpa::routing::{self, RoutingAgent};
 use hardy_bpa::services::{self, Application, Service};
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{Either, Empty};
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use subtle::ConstantTimeEq;
@@ -34,7 +34,68 @@ use crate::config::{GrpcAuthConfig, GrpcTokenEntry};
 use crate::iam::policy::{ContextInput, PolicyEngine, RegoInput, RequestInput, UserInput};
 use crate::internal_storage::InternalStorage;
 
-type GuardBody = Either<Incoming, Empty<Bytes>>;
+type GuardBody = Either<GuardedIncoming, Empty<Bytes>>;
+
+struct GateTicketGuard {
+    gate: Arc<GrpcRegistrationGate>,
+    ticket_id: u64,
+    armed: bool,
+}
+
+impl GateTicketGuard {
+    fn new(gate: Arc<GrpcRegistrationGate>, ticket_id: u64) -> Self {
+        Self {
+            gate,
+            ticket_id,
+            armed: true,
+        }
+    }
+
+    fn revoke_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.gate.revoke_ticket(self.ticket_id);
+        }
+    }
+}
+
+impl Drop for GateTicketGuard {
+    fn drop(&mut self) {
+        self.revoke_now();
+    }
+}
+
+struct GuardedIncoming {
+    inner: Incoming,
+    ticket_guard: Option<GateTicketGuard>,
+}
+
+impl hyper::body::Body for GuardedIncoming {
+    type Data = <Incoming as hyper::body::Body>::Data;
+    type Error = <Incoming as hyper::body::Body>::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        if poll.is_ready() {
+            // Once upstream emits its first frame (RegisterResponse or gRPC error trailers),
+            // or terminates the stream, registration has either consumed the ticket or failed.
+            // Revoke deterministically right away.
+            self.ticket_guard = None;
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 const GATE_TICKET_TTL: Duration = Duration::from_secs(10);
 const MAX_GATE_TICKETS: usize = 256;
@@ -1043,16 +1104,13 @@ where
                 ));
             }
 
-            let ticket_id = gate
-                .as_ref()
-                .zip(reg_kind)
-                .and_then(|(g, kind)| g.grant_ticket(kind));
+            let mut ticket_guard = gate.as_ref().zip(reg_kind).and_then(|(g, kind)| {
+                g.grant_ticket(kind)
+                    .map(|id| GateTicketGuard::new(g.clone(), id))
+            });
 
             let mut guard = sender_cell.lock().await;
             if let Err(e) = guard.ready().await {
-                if let (Some(g), Some(id)) = (&gate, ticket_id) {
-                    g.revoke_ticket(id);
-                }
                 warn!("gRPC upstream not ready: {e}");
                 return Ok::<_, Infallible>(empty_grpc_error("14", "Upstream BPA unavailable"));
             }
@@ -1060,11 +1118,18 @@ where
             drop(guard);
 
             match fut.await {
-                Ok(resp) => Ok::<_, Infallible>(resp.map(Either::Left)),
-                Err(e) => {
-                    if let (Some(g), Some(id)) = (&gate, ticket_id) {
-                        g.revoke_ticket(id);
+                Ok(resp) => {
+                    if resp.body().is_end_stream() {
+                        ticket_guard = None;
                     }
+                    Ok::<_, Infallible>(resp.map(|inner| {
+                        Either::Left(GuardedIncoming {
+                            inner,
+                            ticket_guard,
+                        })
+                    }))
+                }
+                Err(e) => {
                     warn!("gRPC upstream request failed: {e}");
                     Ok::<_, Infallible>(empty_grpc_error("14", "Upstream BPA request failed"))
                 }
@@ -1463,7 +1528,12 @@ async fn handle_client_bridge_conn(
             let fut = guard.send_request(req);
             drop(guard);
             match fut.await {
-                Ok(resp) => Ok::<_, Infallible>(resp.map(Either::Left)),
+                Ok(resp) => Ok::<_, Infallible>(resp.map(|inner| {
+                    Either::Left(GuardedIncoming {
+                        inner,
+                        ticket_guard: None,
+                    })
+                })),
                 Err(e) => {
                     warn!("gRPC bridge forward failed: {e}");
                     Ok::<_, Infallible>(empty_grpc_error("14", "BPA bridge request failed"))
@@ -2592,6 +2662,108 @@ mod tests {
         }
 
         drop(upstream);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_register_request_revokes_gate_ticket_immediately() -> anyhow::Result<()> {
+        use http_body_util::{BodyExt, Full};
+
+        let mock_bpa = Arc::new(crate::mock_bpa::MockBpa::new("dtn://ticket-leak-test/"));
+        let gate = Arc::new(GrpcRegistrationGate::new());
+        let guarded_bpa = Arc::new(GuardedBpaRegistration::new(mock_bpa, gate.clone()));
+        let grpc_cfg = hardy_proto::server::Config {
+            address: "127.0.0.1:0".parse()?,
+            services: vec!["cla".to_string()],
+        };
+        let grpc_server = hardy_proto::server::GrpcServer::new(&grpc_cfg, guarded_bpa)
+            .map_err(|e| anyhow::anyhow!("GrpcServer::new failed: {e}"))?;
+        let bound_internal = grpc_server.local_addr();
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+        let _server_handle = tokio::spawn(async move {
+            let _ = grpc_server.serve(cancel_srv).await;
+        });
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let public_addr = probe.local_addr()?;
+        drop(probe);
+
+        let policy = Arc::new(PolicyEngine::load(None)?);
+        let auth_cfg = GrpcAuthConfig {
+            enabled: true,
+            allow_unauthenticated_non_loopback: false,
+            socket_path: None,
+            socket_group: None,
+            socket_mode: "0660".to_string(),
+            tokens: vec![GrpcTokenEntry {
+                name: "adm-cla".to_string(),
+                token: "secret-admin-tok".to_string(),
+                role: "Admin".to_string(),
+            }],
+        };
+
+        GrpcSecurityGateway::start_with_gate(
+            public_addr,
+            bound_internal,
+            auth_cfg,
+            Some("TEST".to_string()),
+            policy,
+            None,
+            Some(gate),
+            cancel.clone(),
+        )
+        .await?;
+
+        // Send an authenticated /cla.Cla/Register request with a truncated/corrupt protobuf body.
+        let tcp = TcpStream::connect(public_addr).await?;
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake::<_, Full<Bytes>>(TokioIo::new(tcp))
+            .await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // gRPC frame claiming 8 bytes of payload followed by only 3 invalid protobuf bytes.
+        let truncated_grpc_body =
+            Bytes::from_static(&[0x00, 0x00, 0x00, 0x00, 0x08, 0xFF, 0xFF, 0xFF]);
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("http://{public_addr}/cla.Cla/Register"))
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header(header::TE, "trailers")
+            .header(header::AUTHORIZATION, "Bearer secret-admin-tok")
+            .body(Full::new(truncated_grpc_body))?;
+
+        let resp = sender.send_request(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers().get("grpc-status").is_none(),
+            "Expected gateway to authenticate and forward /cla.Cla/Register to upstream, got headers: {:?}",
+            resp.headers()
+        );
+        // Drain response body/trailers so the failed registration stream finishes completely.
+        let _ = resp.into_body().collect().await;
+
+        // Immediately attempt a direct unauthenticated CLA registration against bound_internal:
+        // the ticket from the failed request MUST already be revoked, NOT consumable for 10s.
+        let (bypass_bpa, _guard) =
+            create_remote_bpa(&format!("http://{bound_internal}"), None, None)?;
+        let cla = Arc::new(crate::NoopSenderCla::default());
+        let bypass_res = bypass_bpa
+            .register_cla(
+                "stolen-ticket-cla".to_string(),
+                cla,
+                None,
+                hardy_bpa::cla::ClaInit::default(),
+            )
+            .await;
+        assert!(
+            bypass_res.is_err(),
+            "Direct unauthenticated registration on bound_internal must be rejected after failed gateway /cla.Cla/Register, got: {bypass_res:?}"
+        );
+
+        cancel.cancel();
         Ok(())
     }
 }
