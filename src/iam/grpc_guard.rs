@@ -38,6 +38,10 @@ type GuardBody = Either<Incoming, Empty<Bytes>>;
 
 const GATE_TICKET_TTL: Duration = Duration::from_secs(10);
 const MAX_GATE_TICKETS: usize = 256;
+/// Maximum number of concurrent connections accepted by the client-side gRPC loopback bridge.
+const MAX_CLIENT_BRIDGE_CONNS: usize = 16;
+/// Timeout applied to initial client preface and upstream handshake on the loopback bridge.
+const CLIENT_BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default TCP port for the `dtnpm` gRPC application interface.
 pub const DEFAULT_GRPC_PORT: u16 = 50051;
@@ -1094,6 +1098,209 @@ fn parse_tcp_host_port(endpoint: &str) -> String {
     stripped.split('/').next().unwrap_or(stripped).to_string()
 }
 
+#[cfg(target_os = "linux")]
+fn format_proc_net_tcp_addr(addr: std::net::SocketAddrV4) -> String {
+    let ip_word = u32::from_ne_bytes(addr.ip().octets());
+    format!("{ip_word:08X}:{:04X}", addr.port())
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_proc_net_tcp_peer_uid(
+    proc_net_tcp: &str,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+) -> Option<u32> {
+    let (SocketAddr::V4(peer_v4), SocketAddr::V4(local_v4)) = (peer_addr, local_addr) else {
+        return None;
+    };
+    let expected_local = format_proc_net_tcp_addr(peer_v4);
+    let expected_rem = format_proc_net_tcp_addr(local_v4);
+
+    for line in proc_net_tcp.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        let Some(_sl) = parts.next() else { continue };
+        let Some(local) = parts.next() else { continue };
+        let Some(rem) = parts.next() else { continue };
+        let Some(state) = parts.next() else { continue };
+        let Some(_queues) = parts.next() else {
+            continue;
+        };
+        let Some(_tr) = parts.next() else { continue };
+        let Some(_retrnsmt) = parts.next() else {
+            continue;
+        };
+        let Some(uid_str) = parts.next() else {
+            continue;
+        };
+
+        // Ignore LISTEN ("0A") and TIME_WAIT ("06", which always reports uid 0).
+        if state == "0A" || state == "06" {
+            continue;
+        }
+        if local.eq_ignore_ascii_case(&expected_local) && rem.eq_ignore_ascii_case(&expected_rem) {
+            return uid_str.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_self_effective_uid(status_content: &str) -> Option<u32> {
+    for line in status_content.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut fields = rest.split_whitespace();
+            let _real = fields.next()?;
+            let effective = fields.next()?;
+            return effective.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn current_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_proc_self_effective_uid(&s))
+        .or_else(|| std::fs::metadata("/proc/self").ok().map(|m| m.uid()))
+}
+
+#[cfg(target_os = "linux")]
+fn is_same_uid_loopback_peer(
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    expected_uid: u32,
+) -> bool {
+    let Ok(proc_tcp) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    lookup_proc_net_tcp_peer_uid(&proc_tcp, peer_addr, local_addr) == Some(expected_uid)
+}
+
+fn spawn_client_bridge(
+    target_tcp: String,
+    resolved_socket: Option<PathBuf>,
+    resolved_token: Option<String>,
+    max_conns: usize,
+    handshake_timeout: Duration,
+    #[cfg(target_os = "linux")] expected_uid: u32,
+) -> anyhow::Result<(String, GrpcBridgeGuard)> {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    std_listener.set_nonblocking(true)?;
+    let local_addr = std_listener.local_addr()?;
+
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+        anyhow::anyhow!("prepare_grpc_endpoint with auth/socket requires an active Tokio runtime")
+    })?;
+    let listener = {
+        let _guard = handle.enter();
+        TcpListener::from_std(std_listener)?
+    };
+
+    let cancel = CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_conns.max(1)));
+
+    handle.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_task.cancelled() => break,
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((stream, peer_addr)) => {
+                            if !peer_addr.ip().is_loopback() {
+                                warn!(
+                                    peer = %peer_addr,
+                                    "Rejected non-loopback connection to gRPC client bridge"
+                                );
+                                drop(stream);
+                                continue;
+                            }
+
+                            #[cfg(target_os = "linux")]
+                            {
+                                let allowed = tokio::task::spawn_blocking(move || {
+                                    is_same_uid_loopback_peer(peer_addr, local_addr, expected_uid)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if !allowed {
+                                    warn!(
+                                        peer = %peer_addr,
+                                        local = %local_addr,
+                                        expected_uid,
+                                        "Rejected gRPC client bridge connection from unauthorized UID"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                }
+                            }
+
+                            let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                                warn!(
+                                    peer = %peer_addr,
+                                    limit = max_conns.max(1),
+                                    "Rejected gRPC client bridge connection: concurrent connection limit reached"
+                                );
+                                drop(stream);
+                                continue;
+                            };
+
+                            let _ = stream.set_nodelay(true);
+                            let token_clone = resolved_token.clone();
+                            let sock_clone = resolved_socket.clone();
+                            let tcp_clone = target_tcp.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let mut preface_peek = [0u8; 1];
+                                match tokio::time::timeout(
+                                    handshake_timeout,
+                                    stream.peek(&mut preface_peek),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) => {
+                                        debug!("gRPC client bridge peer closed before sending preface");
+                                        return;
+                                    }
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) => {
+                                        debug!("gRPC client bridge peer read error before preface: {e}");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            peer = %peer_addr,
+                                            "Closed idle gRPC client bridge connection before HTTP/2 preface"
+                                        );
+                                        return;
+                                    }
+                                }
+                                if let Err(e) = handle_client_bridge_conn(
+                                    TokioIo::new(stream),
+                                    tcp_clone,
+                                    sock_clone,
+                                    token_clone,
+                                    handshake_timeout,
+                                ).await {
+                                    debug!("gRPC client bridge connection ended: {e}");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            warn!("gRPC client bridge accept error: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((format!("http://{local_addr}"), GrpcBridgeGuard { cancel }))
+}
+
 /// Resolves optional `token` / `socket_path` (falling back to `DTN_HDY_TOKEN`, `DTN_HDY_SOCKET`,
 /// and automatic loopback UDS discovery on Unix per ADR 0006).
 ///
@@ -1176,57 +1383,23 @@ where
         return Ok((raw_endpoint.to_string(), None));
     }
 
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    std_listener.set_nonblocking(true)?;
-    let local_addr = std_listener.local_addr()?;
-
-    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-        anyhow::anyhow!("prepare_grpc_endpoint with auth/socket requires an active Tokio runtime")
-    })?;
-    let listener = {
-        let _guard = handle.enter();
-        TcpListener::from_std(std_listener)?
-    };
-
-    let cancel = CancellationToken::new();
-    let cancel_task = cancel.clone();
     let target_tcp = parse_tcp_host_port(raw_endpoint);
+    #[cfg(target_os = "linux")]
+    let expected_uid = current_effective_uid().ok_or_else(|| {
+        anyhow::anyhow!("Failed to determine current process UID for gRPC loopback bridge")
+    })?;
 
-    handle.spawn(async move {
-        loop {
-            tokio::select! {
-                _ = cancel_task.cancelled() => break,
-                accept_res = listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _)) => {
-                            let _ = stream.set_nodelay(true);
-                            let token_clone = resolved_token.clone();
-                            let sock_clone = resolved_socket.clone();
-                            let tcp_clone = target_tcp.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_client_bridge_conn(
-                                    TokioIo::new(stream),
-                                    tcp_clone,
-                                    sock_clone,
-                                    token_clone,
-                                ).await {
-                                    debug!("gRPC client bridge connection ended: {e}");
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            warn!("gRPC client bridge accept error: {e}");
-                        }
-                    }
-                }
-            }
-        }
-    });
+    let (bridge_url, guard) = spawn_client_bridge(
+        target_tcp,
+        resolved_socket,
+        resolved_token,
+        MAX_CLIENT_BRIDGE_CONNS,
+        CLIENT_BRIDGE_HANDSHAKE_TIMEOUT,
+        #[cfg(target_os = "linux")]
+        expected_uid,
+    )?;
 
-    Ok((
-        format!("http://{local_addr}"),
-        Some(GrpcBridgeGuard { cancel }),
-    ))
+    Ok((bridge_url, Some(guard)))
 }
 
 async fn handle_client_bridge_conn(
@@ -1234,35 +1407,40 @@ async fn handle_client_bridge_conn(
     target_tcp: String,
     target_socket: Option<PathBuf>,
     token: Option<String>,
+    handshake_timeout: Duration,
 ) -> anyhow::Result<()> {
-    let mut upstream_sender = if let Some(ref sock_path) = target_socket {
-        #[cfg(unix)]
-        {
-            let uds = UnixStream::connect(sock_path).await?;
+    let mut upstream_sender = tokio::time::timeout(handshake_timeout, async {
+        if let Some(ref sock_path) = target_socket {
+            #[cfg(unix)]
+            {
+                let uds = UnixStream::connect(sock_path).await?;
+                let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .handshake::<_, Incoming>(TokioIo::new(uds))
+                    .await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                Ok::<_, anyhow::Error>(sender)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = sock_path;
+                anyhow::bail!("gRPC Unix Domain Socket client is not supported on this platform");
+            }
+        } else {
+            let tcp = TcpStream::connect(&target_tcp).await?;
+            let _ = tcp.set_nodelay(true);
             let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-                .handshake::<_, Incoming>(TokioIo::new(uds))
+                .handshake::<_, Incoming>(TokioIo::new(tcp))
                 .await?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            sender
+            Ok::<_, anyhow::Error>(sender)
         }
-        #[cfg(not(unix))]
-        {
-            let _ = sock_path;
-            anyhow::bail!("gRPC Unix Domain Socket client is not supported on this platform");
-        }
-    } else {
-        let tcp = TcpStream::connect(&target_tcp).await?;
-        let _ = tcp.set_nodelay(true);
-        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .handshake::<_, Incoming>(TokioIo::new(tcp))
-            .await?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
-    };
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("gRPC client bridge upstream handshake timed out"))??;
 
     // Wait for first ready state before serving requests over this stream
     let _ = upstream_sender.ready().await;
@@ -2185,6 +2363,235 @@ mod tests {
         );
 
         cancel.cancel();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_bridge_rejects_connections_above_cap() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        // Live upstream HTTP/2 server so bridge connections complete their upstream handshake
+        // and remain open while held by clients.
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let cancel_up = CancellationToken::new();
+        let cancel_up_task = cancel_up.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_up_task.cancelled() => break,
+                    Ok((sock, _)) = upstream.accept() => {
+                        tokio::spawn(async move {
+                            let svc = service_fn(|_req: Request<Incoming>| async {
+                                Ok::<_, Infallible>(empty_grpc_error("0", "ok"))
+                            });
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(sock), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let (bridge_url, _guard) = prepare_grpc_endpoint_with(
+            &format!("http://{upstream_addr}"),
+            Some("admin-tok"),
+            None,
+            None,
+            None,
+            || None,
+        )?;
+        let bridge_addr: SocketAddr = bridge_url
+            .strip_prefix("http://")
+            .ok_or_else(|| anyhow::anyhow!("Expected http:// bridge url, got {bridge_url}"))?
+            .parse()?;
+
+        // Hold 16 concurrent HTTP/2 connections open against the loopback bridge.
+        let mut held = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let sock = TcpStream::connect(bridge_addr).await?;
+            let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake::<_, Empty<Bytes>>(TokioIo::new(sock))
+                .await?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            held.push((sender, conn_task));
+        }
+
+        // The 17th concurrent connection must be rejected immediately by the bridge.
+        let mut overflow = TcpStream::connect(bridge_addr).await?;
+        let mut buf = [0u8; 16];
+        let read_res = tokio::time::timeout(Duration::from_millis(500), overflow.read(&mut buf))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Bridge failed to reject 17th concurrent connection (timed out)")
+            })?;
+        match read_res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => anyhow::bail!("Expected rejected connection to close, read {n} bytes"),
+        }
+
+        drop(held);
+        cancel_up.cancel();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_client_bridge_enforces_same_uid_via_proc_net_tcp() -> anyhow::Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Unit tests for /proc/self/status and /proc/net/tcp parsers.
+        assert_eq!(
+            parse_proc_self_effective_uid("Name:\ttest\nUid:\t1000\t1001\t1000\t1000\n"),
+            Some(1001)
+        );
+        assert_eq!(parse_proc_self_effective_uid("Name:\ttest\n"), None);
+
+        let local_addr: SocketAddr = "127.0.0.1:50051".parse()?;
+        let peer_addr: SocketAddr = "127.0.0.1:45152".parse()?;
+        let SocketAddr::V4(local_v4) = local_addr else {
+            anyhow::bail!("expected v4");
+        };
+        let SocketAddr::V4(peer_v4) = peer_addr else {
+            anyhow::bail!("expected v4");
+        };
+        let local_hex = format_proc_net_tcp_addr(local_v4);
+        let peer_hex = format_proc_net_tcp_addr(peer_v4);
+        let sample_proc = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: {local_hex} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100\n\
+               1: {peer_hex} {local_hex} 06 00000000:00000000 00:00000000 00000000     0        0 0\n\
+               2: {peer_hex} {local_hex} 01 00000000:00000000 00:00000000 00000000  2000        0 200\n"
+        );
+        assert_eq!(
+            lookup_proc_net_tcp_peer_uid(&sample_proc, peer_addr, local_addr),
+            Some(2000),
+            "must match ESTABLISHED row and skip LISTEN/TIME_WAIT"
+        );
+        assert_eq!(
+            lookup_proc_net_tcp_peer_uid("  sl local rem\n", peer_addr, local_addr),
+            None,
+            "missing socket entry must fail closed"
+        );
+
+        // 2. Live bridge with mismatched expected_uid must reject our connection immediately
+        //    and NEVER forward requests (or the admin bearer token) to upstream.
+        let my_uid = current_effective_uid()
+            .ok_or_else(|| anyhow::anyhow!("Failed to read current effective UID"))?;
+        let foreign_uid = my_uid.wrapping_add(1);
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let cancel_up = CancellationToken::new();
+        let cancel_up_task = cancel_up.clone();
+        let hits_clone = upstream_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_up_task.cancelled() => break,
+                    Ok((sock, _)) = upstream.accept() => {
+                        let hits = hits_clone.clone();
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |_req: Request<Incoming>| {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                async { Ok::<_, Infallible>(empty_grpc_error("0", "ok")) }
+                            });
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(sock), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let (bridge_url, _guard) = spawn_client_bridge(
+            upstream_addr.to_string(),
+            None,
+            Some("admin-tok".to_string()),
+            MAX_CLIENT_BRIDGE_CONNS,
+            Duration::from_secs(2),
+            foreign_uid,
+        )?;
+        let bridge_addr: SocketAddr = bridge_url
+            .strip_prefix("http://")
+            .ok_or_else(|| anyhow::anyhow!("Expected http:// bridge url"))?
+            .parse()?;
+
+        let sock = TcpStream::connect(bridge_addr).await?;
+        let handshake_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake::<_, Empty<Bytes>>(TokioIo::new(sock)),
+        )
+        .await;
+        if let Ok(Ok((mut sender, conn))) = handshake_res {
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/cla.Cla/Register")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Empty::<Bytes>::new())?;
+            let resp_res =
+                tokio::time::timeout(Duration::from_secs(1), sender.send_request(req)).await;
+            assert!(
+                !matches!(resp_res, Ok(Ok(_))),
+                "Unauthorized UID peer must not succeed in forwarding a request through the bridge"
+            );
+        }
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            0,
+            "Upstream must never receive a request from a rejected UID peer"
+        );
+
+        cancel_up.cancel();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_client_bridge_closes_silent_idle_peer_after_timeout() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+
+        #[cfg(target_os = "linux")]
+        let expected_uid = current_effective_uid()
+            .ok_or_else(|| anyhow::anyhow!("Failed to read current effective UID"))?;
+
+        let (bridge_url, _guard) = spawn_client_bridge(
+            upstream_addr.to_string(),
+            None,
+            Some("admin-tok".to_string()),
+            MAX_CLIENT_BRIDGE_CONNS,
+            Duration::from_millis(120),
+            #[cfg(target_os = "linux")]
+            expected_uid,
+        )?;
+        let bridge_addr: SocketAddr = bridge_url
+            .strip_prefix("http://")
+            .ok_or_else(|| anyhow::anyhow!("Expected http:// bridge url"))?
+            .parse()?;
+
+        // Connect and stay completely silent (no HTTP/2 preface): bridge must close it.
+        let mut silent = TcpStream::connect(bridge_addr).await?;
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_secs(1), silent.read(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("Silent peer was not closed after handshake timeout"))?;
+        match res {
+            Ok(0) | Err(_) => {}
+            Ok(n) => anyhow::bail!("Expected silent peer to receive EOF/close, got {n} bytes"),
+        }
+
+        drop(upstream);
         Ok(())
     }
 }
