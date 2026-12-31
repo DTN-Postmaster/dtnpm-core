@@ -403,6 +403,44 @@ mod tests {
             "http:DELETE:/api/v1/bundles"
         )));
 
+        // /api/v1/logs: Operator denied, Admin allowed
+        assert!(!engine.allow(&mk_input(
+            "proxy",
+            true,
+            &["Operator"],
+            "http",
+            "GET",
+            "/api/v1/logs",
+            "http:GET:/api/v1/logs"
+        )));
+        assert!(!engine.allow(&mk_input(
+            "proxy",
+            true,
+            &["Operator"],
+            "http",
+            "HEAD",
+            "/api/v1/logs",
+            "http:HEAD:/api/v1/logs"
+        )));
+        assert!(engine.allow(&mk_input(
+            "proxy",
+            true,
+            &["Admin"],
+            "http",
+            "GET",
+            "/api/v1/logs",
+            "http:GET:/api/v1/logs"
+        )));
+        assert!(engine.allow(&mk_input(
+            "proxy",
+            true,
+            &["Admin"],
+            "http",
+            "HEAD",
+            "/api/v1/logs",
+            "http:HEAD:/api/v1/logs"
+        )));
+
         // gRPC Operator vs Admin
         assert!(engine.allow(&mk_input(
             "local",

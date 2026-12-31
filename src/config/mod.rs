@@ -682,6 +682,22 @@ pub fn contract_tilde(path: &Path) -> String {
     path.display().to_string()
 }
 
+fn default_max_tls_connections() -> usize {
+    256
+}
+
+fn default_tls_handshake_timeout_secs() -> u64 {
+    10
+}
+
+fn default_max_sse_connections() -> usize {
+    64
+}
+
+fn default_max_concurrent_logins() -> usize {
+    4
+}
+
 /// Web dashboard and REST API interface settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -697,6 +713,28 @@ pub struct WebConfig {
         alias = "static_dir"
     )]
     pub static_dir: PathBuf,
+
+    /// Maximum number of concurrent TLS connections accepted by the HTTPS web server.
+    #[serde(default = "default_max_tls_connections", alias = "max_tls_connections")]
+    pub max_tls_connections: usize,
+
+    /// Timeout in seconds for completing a TLS handshake before closing the socket.
+    #[serde(
+        default = "default_tls_handshake_timeout_secs",
+        alias = "tls_handshake_timeout_secs"
+    )]
+    pub tls_handshake_timeout_secs: u64,
+
+    /// Maximum number of concurrent SSE event streams (`GET /api/v1/events`).
+    #[serde(default = "default_max_sse_connections", alias = "max_sse_connections")]
+    pub max_sse_connections: usize,
+
+    /// Maximum number of concurrent Argon2id login password verifications.
+    #[serde(
+        default = "default_max_concurrent_logins",
+        alias = "max_concurrent_logins"
+    )]
+    pub max_concurrent_logins: usize,
 }
 
 impl Default for WebConfig {
@@ -704,6 +742,10 @@ impl Default for WebConfig {
         Self {
             address: default_web_addr(),
             static_dir: default_web_static_dir(),
+            max_tls_connections: default_max_tls_connections(),
+            tls_handshake_timeout_secs: default_tls_handshake_timeout_secs(),
+            max_sse_connections: default_max_sse_connections(),
+            max_concurrent_logins: default_max_concurrent_logins(),
         }
     }
 }
@@ -3053,5 +3095,64 @@ monitor-beacons = false # passive RF monitor toggle
         } else {
             panic!("expected MercuryArq");
         }
+    }
+
+    #[test]
+    fn test_web_config_security_limits_serde_yaml_and_toml() {
+        let def = WebConfig::default();
+        assert_eq!(def.max_tls_connections, 256);
+        assert_eq!(def.tls_handshake_timeout_secs, 10);
+        assert_eq!(def.max_sse_connections, 64);
+        assert_eq!(def.max_concurrent_logins, 4);
+
+        // Minimal TOML omitting new fields uses defaults
+        let minimal_toml = r#"
+[web]
+address = "127.0.0.1:8088"
+"#;
+        let cfg_min: HamConfig = toml::from_str(minimal_toml).expect("parse minimal TOML");
+        let web_min = cfg_min.web.expect("web config");
+        assert_eq!(web_min.max_tls_connections, 256);
+        assert_eq!(web_min.tls_handshake_timeout_secs, 10);
+        assert_eq!(web_min.max_sse_connections, 64);
+        assert_eq!(web_min.max_concurrent_logins, 4);
+
+        // Explicit kebab-case TOML overrides
+        let custom_toml = r#"
+[web]
+address = "127.0.0.1:8443"
+max-tls-connections = 128
+tls-handshake-timeout-secs = 5
+max-sse-connections = 32
+max-concurrent-logins = 2
+"#;
+        let cfg_toml: HamConfig = toml::from_str(custom_toml).expect("parse custom TOML");
+        let web_toml = cfg_toml.web.expect("web config");
+        assert_eq!(web_toml.max_tls_connections, 128);
+        assert_eq!(web_toml.tls_handshake_timeout_secs, 5);
+        assert_eq!(web_toml.max_sse_connections, 32);
+        assert_eq!(web_toml.max_concurrent_logins, 2);
+
+        // Explicit kebab-case YAML overrides + serialization uses kebab-case
+        let custom_yaml = r#"
+web:
+  address: "127.0.0.1:9443"
+  max-tls-connections: 512
+  tls-handshake-timeout-secs: 15
+  max-sse-connections: 16
+  max-concurrent-logins: 8
+"#;
+        let cfg_yaml: HamConfig = yaml_serde::from_str(custom_yaml).expect("parse custom YAML");
+        let web_yaml = cfg_yaml.web.expect("web config");
+        assert_eq!(web_yaml.max_tls_connections, 512);
+        assert_eq!(web_yaml.tls_handshake_timeout_secs, 15);
+        assert_eq!(web_yaml.max_sse_connections, 16);
+        assert_eq!(web_yaml.max_concurrent_logins, 8);
+
+        let serialized_toml = toml::to_string(&web_yaml).expect("serialize WebConfig TOML");
+        assert!(serialized_toml.contains("max-tls-connections = 512"));
+        assert!(serialized_toml.contains("tls-handshake-timeout-secs = 15"));
+        assert!(serialized_toml.contains("max-sse-connections = 16"));
+        assert!(serialized_toml.contains("max-concurrent-logins = 8"));
     }
 }
