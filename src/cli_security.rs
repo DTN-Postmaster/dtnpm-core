@@ -5,8 +5,50 @@ use hardy_bpv7::bpsec::rfc9173::ScopeFlags;
 use hardy_bpv7::bpsec::signer::{Context as SignerContext, Signer};
 use hardy_bpv7::eid::Eid;
 use serde::Deserialize;
-use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// Maximum permitted size for a CLI keystore TOML file (1 MiB).
+const MAX_KEYSTORE_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum permitted size for an individual CLI key file (64 KiB).
+const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let file = crate::secure_fs::open_regular_nofollow(path)
+        .with_context(|| format!("Failed to open {label} at '{}'", path.display()))?;
+    crate::secure_fs::warn_if_permissive_mode(path, label);
+
+    let meta = file.metadata().with_context(|| {
+        format!(
+            "Failed to inspect metadata for {label} at '{}'",
+            path.display()
+        )
+    })?;
+    if meta.len() > max_bytes {
+        anyhow::bail!(
+            "{label} '{}' exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        );
+    }
+
+    let mut data = Zeroizing::new(Vec::new());
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut data)
+        .with_context(|| format!("Failed to read {label} at '{}'", path.display()))?;
+    if (data.len() as u64) > max_bytes {
+        anyhow::bail!(
+            "{label} '{}' exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        );
+    }
+    Ok(data)
+}
 
 /// Supported signature algorithms for bundle authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -77,9 +119,10 @@ impl KeyStore {
 
     /// Load keystore from TOML file.
     pub fn load_file(path: &Path) -> Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read keystore file at {}", path.display()))?;
-        let config: KeystoreConfig = toml::from_str(&content)
+        let raw = read_regular_file_bounded(path, MAX_KEYSTORE_FILE_BYTES, "Keystore file")?;
+        let content = std::str::from_utf8(&raw)
+            .with_context(|| format!("Keystore file at '{}' is not valid UTF-8", path.display()))?;
+        let config: KeystoreConfig = toml::from_str(content)
             .with_context(|| format!("Failed to parse keystore TOML at {}", path.display()))?;
         Self::from_config(config, path.parent())
     }
@@ -173,10 +216,10 @@ pub enum VerifyResult {
 /// Performs auto-detection for PEM, Hex, or raw binary format.
 pub fn load_key(key_opt: Option<&str>, key_file_opt: Option<&str>) -> Result<KeyMaterial> {
     let (input_data, is_file) = match (key_opt, key_file_opt) {
-        (Some(inline_key), None) => (inline_key.as_bytes().to_vec(), false),
+        (Some(inline_key), None) => (Zeroizing::new(inline_key.as_bytes().to_vec()), false),
         (None, Some(file_path)) => {
-            let data = fs::read(file_path)
-                .with_context(|| format!("Failed to read key file at '{file_path}'"))?;
+            let data =
+                read_regular_file_bounded(Path::new(file_path), MAX_KEY_FILE_BYTES, "Key file")?;
             (data, true)
         }
         (Some(_), Some(_)) => {
@@ -308,6 +351,31 @@ pub fn verify_bundle(binbundle: &[u8], keystore: &KeyStore) -> VerifyResult {
         return VerifyResult::Unsigned;
     }
 
+    // Require at least one BIB explicitly targeting payload block #1 and enforce node concordance
+    // between every payload BIB's security_source and the bundle's primary.id.source.
+    let primary_source_str = parsed.bundle.primary.id.source.to_string();
+    let primary_node = crate::internal_storage::normalize_peer_node(&primary_source_str);
+
+    let mut has_payload_bib = false;
+    for ops in parsed.bibs.values() {
+        if ops.operations().contains_key(&1) {
+            has_payload_bib = true;
+            let bib_source_str = ops.source().to_string();
+            let bib_node = crate::internal_storage::normalize_peer_node(&bib_source_str);
+            if bib_node != primary_node {
+                return VerifyResult::Invalid(format!(
+                    "Security source node ({bib_node}) does not match bundle primary source node ({primary_node})"
+                ));
+            }
+        }
+    }
+
+    if !has_payload_bib {
+        return VerifyResult::Invalid(
+            "Bundle integrity block does not target payload block #1".to_string(),
+        );
+    }
+
     // Check for missing keys
     for ops in parsed.bibs.values() {
         let sec_source = ops.source();
@@ -344,6 +412,12 @@ pub fn verify_bundle(binbundle: &[u8], keystore: &KeyStore) -> VerifyResult {
         Ok(v) => v,
         Err(e) => return VerifyResult::Invalid(e.to_string()),
     };
+
+    if verifiers.is_empty() {
+        return VerifyResult::Invalid(
+            "No payload integrity verifier produced for payload block #1".to_string(),
+        );
+    }
 
     let payload_slice = parsed
         .bundle
@@ -599,6 +673,121 @@ mod tests {
                 )?;
             }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_bundle_rejects_bib_not_targeting_payload() -> Result<()> {
+        let secret = "my-secret-hamradio-key";
+        let source = "dtn://alice/svc".parse::<Eid>()?;
+        let destination = "dtn://bob/svc".parse::<Eid>()?;
+
+        let (orig_bundle, binbundle) = Builder::new(source.clone(), destination)
+            .with_payload(b"original payload".to_vec().into())
+            .with_lifetime(Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow!("Failed to build bundle: {e}"))?;
+
+        let key = Key {
+            key_type: Type::octet_sequence(secret.as_bytes()),
+            key_algorithm: Some(KeyAlgorithm::HS256),
+            operations: Some([Operation::Sign].into_iter().collect()),
+            ..Default::default()
+        };
+
+        // Sign ONLY block #0 (primary block), leaving payload block #1 unsigned.
+        let signed_bytes = Signer::new(&orig_bundle, &binbundle)
+            .sign_block(
+                0,
+                SignerContext::HMAC_SHA2(ScopeFlags::default()),
+                source,
+                &key,
+            )
+            .map_err(|(_, e)| anyhow!("Failed to sign primary block: {e}"))?
+            .rebuild()
+            .map_err(|e| anyhow!("Failed to rebuild bundle: {e}"))?
+            .into_vec();
+
+        // Tamper with payload block #1 bytes (same length so CBOR framing remains intact).
+        let mut tampered = signed_bytes.clone();
+        let needle = b"original payload";
+        let pos = tampered
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .ok_or_else(|| anyhow!("Expected payload bytes in rebuilt bundle"))?;
+        tampered[pos..pos + needle.len()].copy_from_slice(b"tampered payload");
+
+        let mut keystore = KeyStore::empty();
+        keystore.add_key("dtn://alice/*", secret.as_bytes());
+
+        // Both untampered and tampered bundles whose BIB does not cover payload #1 must be Invalid.
+        let _reason_untampered = assert_invalid_with_nonempty_reason(
+            verify_bundle(&signed_bytes, &keystore),
+            "BIB targeting only block #0 (untampered payload)",
+        )?;
+        let _reason_tampered = assert_invalid_with_nonempty_reason(
+            verify_bundle(&tampered, &keystore),
+            "BIB targeting only block #0 (tampered payload)",
+        )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_bundle_rejects_security_source_mismatch() -> Result<()> {
+        let bob_secret = "bob-shared-secret-key-32-bytes!!";
+        let bob_key = load_key(Some(bob_secret), None)?;
+
+        let alice_source = "dtn://alice/svc".parse::<Eid>()?;
+        let bob_sec_source = "dtn://bob/svc".parse::<Eid>()?;
+        let destination = "dtn://charlie/svc".parse::<Eid>()?;
+
+        let (_orig_bundle, binbundle) = Builder::new(alice_source, destination)
+            .with_payload(b"spoofed from alice".to_vec().into())
+            .with_lifetime(Duration::from_secs(3600))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow!("Failed to build bundle: {e}"))?;
+
+        // Sign bundle claiming primary.id.source = dtn://alice/svc using Bob's security_source and key.
+        let (_signed, signed_bytes) = sign_bundle(&binbundle, &bob_key, Some(bob_sec_source))?;
+
+        let mut keystore = KeyStore::empty();
+        keystore.add_key("dtn://bob/*", bob_secret.as_bytes());
+
+        let _reason = assert_invalid_with_nonempty_reason(
+            verify_bundle(&signed_bytes, &keystore),
+            "primary source alice signed by security_source bob",
+        )?;
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_keystore_and_load_key_reject_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_key = dir.path().join("real.key");
+        std::fs::write(&real_key, b"super-secret-key-material")?;
+        let key_link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&real_key, &key_link)?;
+
+        let key_err = load_key(None, Some(&key_link.to_string_lossy()));
+        assert!(key_err.is_err(), "load_key must reject symlink key files");
+
+        let real_ks = dir.path().join("keystore.toml");
+        std::fs::write(
+            &real_ks,
+            "[[keys]]\neid = \"dtn://alice/*\"\nkey = \"super-secret-key-material\"\n",
+        )?;
+        let ks_link = dir.path().join("keystore-link.toml");
+        std::os::unix::fs::symlink(&real_ks, &ks_link)?;
+
+        let ks_err = KeyStore::load_file(&ks_link);
+        assert!(
+            ks_err.is_err(),
+            "KeyStore::load_file must reject symlink keystore files"
+        );
 
         Ok(())
     }

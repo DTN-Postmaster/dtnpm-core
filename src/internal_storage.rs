@@ -110,6 +110,7 @@ pub struct FileBundleRecord {
     /// Payload size in bytes
     pub size: u64,
     /// Absolute path to the raw payload file on disk
+    #[serde(skip_serializing, default)]
     pub payload_path: String,
     /// Detected MIME type (e.g. "text/markdown", "image/png", "application/octet-stream")
     pub mime_type: String,
@@ -1840,6 +1841,7 @@ impl InternalStorage {
     }
 
     /// Creates a new local IAM user or updates an existing user's password and role.
+    /// Invalidates all existing sessions for the user within the same transaction.
     pub fn upsert_iam_user(
         &self,
         username: &str,
@@ -1854,12 +1856,13 @@ impl InternalStorage {
         let password_hash = Self::hash_password(password)?;
         let now_secs = OffsetDateTime::now_utc().unix_timestamp();
 
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+        let tx = conn.transaction()?;
 
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO iam_users (username, password_hash, role, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?4)
@@ -1871,7 +1874,12 @@ impl InternalStorage {
             params![username, password_hash, canonical_role, now_secs],
         )?;
 
-        let record = conn.query_row(
+        tx.execute(
+            "DELETE FROM iam_sessions WHERE username = ?1",
+            params![username],
+        )?;
+
+        let record = tx.query_row(
             "SELECT username, role, created_at, updated_at FROM iam_users WHERE username = ?1",
             params![username],
             |r| {
@@ -1883,6 +1891,7 @@ impl InternalStorage {
                 })
             },
         )?;
+        tx.commit()?;
         Ok(record)
     }
 
@@ -2061,7 +2070,10 @@ impl InternalStorage {
         );
 
         let mut stmt = conn.prepare(
-            "SELECT session_id, username, role, created_at, expires_at, last_seen_at, user_agent, client_ip FROM iam_sessions WHERE session_id = ?1 AND expires_at > ?2",
+            "SELECT s.session_id, s.username, u.role, s.created_at, s.expires_at, s.last_seen_at, s.user_agent, s.client_ip \
+             FROM iam_sessions s \
+             INNER JOIN iam_users u ON s.username = u.username \
+             WHERE s.session_id = ?1 AND s.expires_at > ?2",
         )?;
         let mut rows = stmt.query_map(params![session_hash, now_secs], |r| {
             Ok(IamSessionRecord {
@@ -3708,12 +3720,12 @@ mod tests {
         assert_eq!(deleted_user_sessions, 0);
         assert_eq!(remaining_sessions, 1);
 
-        // Upserting an existing user uses ON CONFLICT DO UPDATE (not REPLACE) and preserves active sessions.
+        // Upserting an existing user rotates credentials/role and invalidates its active sessions atomically.
         storage.upsert_iam_user("f4other", "RotatedSecret!88", "Operator")?;
         assert!(
             storage
                 .get_valid_iam_session(&sess_b1.session_id)?
-                .is_some()
+                .is_none()
         );
 
         Ok(())
@@ -3783,6 +3795,108 @@ mod tests {
                 .get_retained_raw_bundle("b2", now_ms)?
                 .is_some()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_upsert_iam_user_invalidates_sessions_and_joins_live_role() -> anyhow::Result<()> {
+        let storage = InternalStorage::new_in_memory()?;
+        storage.upsert_iam_user("f4admin", "InitialSecret!42", "Admin")?;
+        storage.upsert_iam_user("f4peer", "PeerSecret!42", "Operator")?;
+
+        let admin_sess =
+            storage.create_iam_session("f4admin", "Admin", 3600, Some("UA"), Some("127.0.0.1"))?;
+        let peer_sess = storage.create_iam_session("f4peer", "Operator", 3600, None, None)?;
+
+        let loaded = storage
+            .get_valid_iam_session(&admin_sess.session_id)?
+            .ok_or_else(|| anyhow::anyhow!("Expected active admin session"))?;
+        assert_eq!(loaded.role, "Admin");
+
+        // 1. Live role JOIN: direct role demotion in iam_users must immediately reflect in
+        //    get_valid_iam_session without trusting stale iam_sessions.role.
+        {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            conn.execute(
+                "UPDATE iam_users SET role = 'Operator' WHERE username = ?1",
+                params!["f4admin"],
+            )?;
+        }
+        let demoted = storage
+            .get_valid_iam_session(&admin_sess.session_id)?
+            .ok_or_else(|| anyhow::anyhow!("Expected session to remain readable before upsert"))?;
+        assert_eq!(
+            demoted.role, "Operator",
+            "get_valid_iam_session must read live role from iam_users"
+        );
+
+        // Restore role to Admin and verify upsert_iam_user invalidates existing sessions.
+        {
+            let conn = storage
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Mutex poisoned"))?;
+            conn.execute(
+                "UPDATE iam_users SET role = 'Admin' WHERE username = ?1",
+                params!["f4admin"],
+            )?;
+        }
+
+        storage.upsert_iam_user("f4admin", "RotatedSecret!99", "Operator")?;
+        assert!(
+            storage
+                .get_valid_iam_session(&admin_sess.session_id)?
+                .is_none(),
+            "upsert_iam_user must invalidate all existing sessions for the updated user"
+        );
+        assert!(
+            storage
+                .get_valid_iam_session(&peer_sess.session_id)?
+                .is_some(),
+            "upsert_iam_user must not invalidate sessions belonging to other users"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_bundle_record_json_omits_payload_path() -> anyhow::Result<()> {
+        let rec = FileBundleRecord {
+            id: "dtn://f4jxq/files@12345.0".to_string(),
+            source_eid: "dtn://f4jxq/files".to_string(),
+            destination_eid: "dtn://stata/files".to_string(),
+            creation_timestamp: 1_700_000_000_000,
+            lifetime_secs: 3600,
+            expiry_timestamp: 1_700_003_600_000,
+            size: 1024,
+            payload_path: "/var/lib/dtnpm/internal_services/files/internal_blob.bin".to_string(),
+            mime_type: "application/octet-stream".to_string(),
+            is_sticky: false,
+            is_read: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            auth_status: "valid".to_string(),
+            delivery_status: None,
+            delivery_reason: None,
+            delivery_updated_at: None,
+        };
+
+        let val = serde_json::to_value(&rec)?;
+        assert!(
+            val.get("payload_path").is_none(),
+            "FileBundleRecord JSON must omit server-local payload_path, got: {val}"
+        );
+        let json_str = serde_json::to_string(&rec)?;
+        assert!(!json_str.contains("payload_path"));
+        assert!(!json_str.contains("internal_blob.bin"));
+
+        // Deserializing JSON without payload_path must still succeed with default empty string.
+        let roundtrip: FileBundleRecord = serde_json::from_str(&json_str)?;
+        assert_eq!(roundtrip.id, rec.id);
+        assert!(roundtrip.payload_path.is_empty());
 
         Ok(())
     }

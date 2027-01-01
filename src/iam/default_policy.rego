@@ -40,6 +40,7 @@ allow {
     "Operator" in input.user.roles
     input.request.interface == "http"
     input.request.method in ["GET", "HEAD"]
+    input.request.path != "/api/v1/logs"
 }
 
 allow {
